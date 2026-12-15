@@ -113,6 +113,47 @@ def check_symbols(lib, baseline):
     return errors
 
 
+ALLOWED_NEEDED = re.compile(
+    r"^(libopenvino\.so.*|libtbb.*\.so.*|libstdc\+\+\.so.*|libgcc_s\.so.*|libc\.so.*|libm\.so.*|"
+    r"ld-linux.*|libpthread.*|libdl.*|librt.*)$"
+)
+
+
+def check_extension_binary(lib):
+    """G4/G5: the extension exports one symbol and links only OpenVINO, TBB and system libraries."""
+    errors = []
+    syms = [s for s in exports(lib)]
+    if syms != ["ov_genai_query_extension"]:
+        errors.append(f"G5: exported symbols must be exactly ov_genai_query_extension, got {sorted(syms)[:5]}")
+    needed = subprocess.run(["readelf", "-d", lib], capture_output=True, text=True).stdout
+    for m in re.finditer(r"NEEDED.*\[(.+?)\]", needed):
+        if not ALLOWED_NEEDED.match(m.group(1)):
+            errors.append(f"G4: unexpected NEEDED library {m.group(1)}")
+    return errors
+
+
+def check_extension_sources():
+    """G6/G8/G10: source level rules inside src/extension/src."""
+    errors = []
+    root = REPO / "src/extension/src"
+    for path in root.rglob("*"):
+        if path.suffix not in (".cpp", ".hpp", ".h") or not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(errors="ignore")
+        if re.search(r"\bcore(\(\))?\s*(\.|->)\s*set_property\s*\(|\bm_core->set_property|\bget_core\(\)->set_property", text):
+            errors.append(f"G10: set_property on a shared ov::Core in {rel}")
+        if re.search(r'^\s*#\s*include\s+"openvino/genai/(?!extension/|generic_pipeline\.hpp|streamer_base\.hpp)', text, re.M):
+            errors.append(f"G4: {rel} includes a genai header that implies linking the host")
+        owner = re.match(r"families/([^/]+)/", rel)
+        for m in re.finditer(r'#\s*include\s+"families/([^/"]+)/', text):
+            if not owner or m.group(1) != owner.group(1):
+                errors.append(f"G8: {rel} includes family '{m.group(1)}' from outside it")
+        if owner is None and re.search(r'#\s*include\s+"families/(?!family_registry\.hpp)', text):
+            errors.append(f"G8: engine / entry file {rel} includes a family")
+    return errors
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--genai-tree", action="store_true")
@@ -120,6 +161,8 @@ def main():
     ap.add_argument("--symbols")
     ap.add_argument("--baseline")
     ap.add_argument("--write-baseline", action="store_true")
+    ap.add_argument("--extension", help="path to libopenvino_genai_extension.so (G4/G5)")
+    ap.add_argument("--extension-sources", action="store_true", help="G4/G6/G8/G10 source scan")
     args = ap.parse_args()
 
     errors = []
@@ -130,6 +173,10 @@ def main():
             Path(args.baseline).write_text("\n".join(sorted(exports(args.symbols))) + "\n")
         else:
             errors += check_symbols(args.symbols, args.baseline)
+    if args.extension:
+        errors += check_extension_binary(args.extension)
+    if args.extension_sources:
+        errors += check_extension_sources()
     for e in errors:
         print(e)
     print("check_purity: " + ("FAILED" if errors else "OK"))
