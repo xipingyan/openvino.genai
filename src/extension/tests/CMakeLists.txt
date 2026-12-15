@@ -73,3 +73,16 @@ if(ENABLE_PYTHON AND TARGET py_openvino_genai AND Python3_EXECUTABLE)
                      OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
                      ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/python/test_generic_pipeline.py")
 endif()
+
+# Black box tests of the real extension library through GenericPipeline (CPU only).
+if(TARGET openvino_genai_extension AND GENAI_EXT_WITH_DEMO_FAMILY)
+    add_executable(ov_genai_ext_tests families/demo_scale_add/demo_scale_add_tests.cpp)
+    target_link_libraries(ov_genai_ext_tests PRIVATE openvino::genai gtest_main)
+    target_compile_definitions(ov_genai_ext_tests PRIVATE
+        GENAI_EXT_LIBRARY="$<TARGET_FILE:openvino_genai_extension>"
+        DEMO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/demo_scale_add")
+    add_dependencies(ov_genai_ext_tests openvino_genai_extension)
+    set_target_properties(ov_genai_ext_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+    add_test(NAME ov_genai_ext_tests COMMAND ov_genai_ext_tests)
+endif()
