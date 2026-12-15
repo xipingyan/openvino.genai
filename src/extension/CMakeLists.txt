@@ -19,11 +19,13 @@ set(GENAI_EXT_ENGINE_SOURCES
     src/engine/environment/pipeline_environment.cpp
     src/engine/schema/execution_mode.cpp
     src/engine/schema/module_data_type.cpp
+    src/engine/utils/compile_cache_resolver.cpp
     src/engine/utils/env_utils.cpp
     src/engine/utils/model_path_resolver.cpp
     src/engine/utils/numpy_utils.cpp
     src/engine/utils/port_type_check.cpp
     src/engine/utils/profiler.cpp
+    src/engine/utils/safetensors_reader.cpp
     src/engine/utils/tensor_dump.cpp
     src/engine/utils/tensor_utils.cpp
     src/engine/utils/type_conversion.cpp
@@ -53,6 +55,7 @@ add_library(openvino_genai_extension SHARED
     src/entry/composable_provider.cpp
     src/entry/pipeline_runner.cpp
     ${GENAI_EXT_FAMILY_SOURCES})
+target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
 target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_engine)
 set_target_properties(openvino_genai_extension PROPERTIES
     CXX_VISIBILITY_PRESET hidden

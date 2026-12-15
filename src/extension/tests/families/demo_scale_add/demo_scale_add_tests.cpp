@@ -81,7 +81,7 @@ TEST_F(DemoScaleAddTest, RoutesByTaskInPipelineYaml) {
     EXPECT_EQ(ov::genai::GenericPipeline(dir, "CPU").task_type(), "demo_scale_add");
     EXPECT_EQ(ov::genai::GenericPipeline("demo_scale_add", dir, "CPU").task_type(), "demo_scale_add");
     auto msg = error_of([&] {
-        ov::genai::GenericPipeline("video_super_resolution", dir, "CPU");
+        ov::genai::GenericPipeline("no_such_task", dir, "CPU");
     });
     EXPECT_NE(msg.find("no registered extension declares task"), std::string::npos) << msg;
 }

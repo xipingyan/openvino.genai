@@ -16,6 +16,14 @@ set(GENAI_EXT_FLASHVSR_RUNTIME_SOURCES
     "${GENAI_EXT_ROOT}/src/families/flashvsr/runtime/modeling_flashvsr_rope.cpp"
     "${GENAI_EXT_ROOT}/src/families/flashvsr/runtime/modeling_flashvsr_time_gather.cpp")
 
+set(GENAI_EXT_FLASHVSR_MODULE_SOURCES
+    "${GENAI_EXT_ROOT}/src/families/flashvsr/register.cpp"
+    "${GENAI_EXT_ROOT}/src/families/flashvsr/modules/denoiser_loop_module.cpp"
+    "${GENAI_EXT_ROOT}/src/families/flashvsr/modules/flashvsr_tc_decoder.cpp"
+    "${GENAI_EXT_ROOT}/src/families/flashvsr/modules/vae_decoder_module.cpp"
+    "${GENAI_EXT_ROOT}/src/families/flashvsr/modules/video_preprocess_module.cpp")
+
 list(APPEND GENAI_EXT_FAMILY_SOURCES
     ${GENAI_EXT_FLASHVSR_RUNTIME_SOURCES}
-    ${GENAI_EXT_MODELING_SDK_SOURCES})
+    ${GENAI_EXT_MODELING_SDK_SOURCES}
+    ${GENAI_EXT_FLASHVSR_MODULE_SOURCES})

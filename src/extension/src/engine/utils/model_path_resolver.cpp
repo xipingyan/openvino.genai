@@ -188,22 +188,14 @@ fs::path resolve_configured_value(const IBaseModuleDesc& desc,
     // that references it, and resolving the working-directory candidate first would make
     // resolution depend on the launch directory -- a file that happens to exist at the same
     // relative path under wherever the process was started would silently shadow the intended
-    // YAML-relative file, breaking reproducibility across launch locations. Model paths keep the
-    // original working-directory-first order (`resolve_model_path`'s own behavior, unaffected).
-    if (use_model_root) {
-        if (auto found = try_as_configured()) {
-            return *found;
-        }
-        if (auto found = try_config_directory()) {
-            return *found;
-        }
-    } else {
-        if (auto found = try_config_directory()) {
-            return *found;
-        }
-        if (auto found = try_as_configured()) {
-            return *found;
-        }
+    // YAML-relative file, breaking reproducibility across launch locations.
+    // Extension deviation from the mx resolver: model paths use the same config-directory-first order, because a
+    // bundle's pipeline.yaml refers to its own files ("." is the bundle) and must not depend on the process CWD.
+    if (auto found = try_config_directory()) {
+        return *found;
+    }
+    if (auto found = try_as_configured()) {
+        return *found;
     }
 
     throw PipelineException(prefix(desc) + "'" + param_name + "' = '" + raw +

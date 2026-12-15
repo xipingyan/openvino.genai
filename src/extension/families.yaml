@@ -5,3 +5,10 @@
   devices: [CPU, GPU]
   converter: none
   status: demo        # test-only toy family; built when GENAI_EXT_WITH_DEMO_FAMILY=ON
+- name: flashvsr
+  tasks: [video_super_resolution]
+  model_types: [flashvsr]
+  requires: [ov_runtime_extension]
+  devices: [GPU, CPU]
+  converter: ov_genai_ext_convert
+  status: stable
