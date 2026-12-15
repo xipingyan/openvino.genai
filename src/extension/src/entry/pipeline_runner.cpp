@@ -124,7 +124,13 @@ ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical,
         if (module->type_name != ov::pipeline::kParameterModuleTypeName) continue;
         for (const auto& port : module->outputs) {
             auto it = result.find(port.name);
-            if (it == result.end()) continue;
+            if (it == result.end()) {
+                // An optional streamer is "absent" as an inactive streamer, like the mx samples pass it.
+                if (port.dt_type == ov::pipeline::DataType::VideoStreamerVariantPtr) {
+                    result[port.name] = ov::Any(std::make_shared<ov::genai::VideoStreamerVariant>(std::monostate{}));
+                }
+                continue;
+            }
             if (port.dt_type == ov::pipeline::DataType::Int && it->second.is<int64_t>()) {
                 it->second = ov::Any(static_cast<int>(it->second.as<int64_t>()));
             } else if (port.dt_type == ov::pipeline::DataType::Float && it->second.is<double>()) {

@@ -1,0 +1,22 @@
+# OpenVINO GenAI extension
+
+`libopenvino_genai_extension.so` adds YAML pipeline based tasks to `ov::genai::GenericPipeline` without changing the
+GenAI core API. The first task is FlashVSR video super resolution (`video_super_resolution`).
+
+```cpp
+ov::genai::add_extension("<ov>/openvino_extensions/libopenvino_runtime_extension.so");  // ve1 ops + GPU kernels
+ov::genai::add_extension("<genai>/libopenvino_genai_extension.so");
+ov::genai::GenericPipeline pipe("/models/flashvsr_v1_1_tiny", "GPU", {{"cache_dir", "./ov_cache"}});
+auto out = pipe.generate({{"video", u8_tensor_FHW3}, {"seed", 0}, {"video_streamer", on_chunk}});
+```
+
+Both libraries must be built against the same OpenVINO build as the host. Nothing is loaded implicitly.
+
+Build: `-DENABLE_GENAI_EXTENSION=ON` (add `-DENABLE_PYTHON=ON` for the Python tests). Rules and layout:
+[AGENTS.md](AGENTS.md). Design: `design_doc/genai_extension_design_v3.md`.
+
+Pipeline properties (`GenericPipeline` constructor): `pipeline_config` (yaml name inside the model directory, default
+`pipeline.yaml`), `cache_dir` (prefix for every module that declares a `cache_dir` param), `<module>.<param>`
+(overrides a module param). Other keys are rejected.
+
+Checks: `tools/check_purity.py`, `tools/pipeline_templates.py --check`.
