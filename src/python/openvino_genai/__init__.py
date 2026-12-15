@@ -190,3 +190,6 @@ from .py_openvino_genai import (
     Text2SpeechDecodedResults,
     Text2SpeechPipeline,
 )
+
+# Generic pipeline / extensions
+from .py_openvino_genai import GenericPipeline, add_extension
