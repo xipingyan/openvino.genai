@@ -1,0 +1,112 @@
+# Copyright (C) 2026 Intel Corporation
+
+task: video_super_resolution
+global_context:
+  model_type: flashvsr
+pipeline_modules:
+  pipeline_params:
+    outputs:
+      - name: video
+        type: OVTensor
+      - name: seed
+        type: Int
+    type: ParameterModule
+  video_preprocess:
+    device: ${device}
+    inputs:
+      - name: video
+        source: pipeline_params.video
+        type: OVTensor
+    outputs:
+      - name: raw_data
+        type: OVTensor
+      - name: video_geometry
+        type: VecInt64
+    params:
+      model_path: "."  # unused by the FlashVSR path, required by the module spec
+      # Upscale target: either a uniform factor via `scale`, or a direct pixel resolution via
+      # `target_width`/`target_height` (set both together; independent horizontal/vertical scale
+      # factors are then allowed). `target_width`/`target_height` take precedence when set.
+      # scale: 1.5
+      target_width: 1920
+      target_height: 1152
+      size_multiple: 128
+      frame_multiple: 8
+      tail_repeat: 4
+      min_frames: 33                     # fixed 2-chunk `tiny` schedule
+    type: VideoPreprocessModule
+  denoiser_loop:
+    device: ${device}
+    inputs:
+      - name: lq_video
+        source: video_preprocess.raw_data
+        type: OVTensor
+      - name: video_geometry
+        source: video_preprocess.video_geometry
+        type: VecInt64
+      - name: seed
+        source: pipeline_params.seed
+        type: Int
+    outputs:
+      - name: video_latents
+        type: OVTensor
+    params:
+      model_path: "."
+      # Per-run weight offload: the compiled `lq_proj_in` + `dit` models are released as soon as
+      # this module's run() returns, so they are no longer resident while vae_decoder compiles and
+      # runs. Peak device memory becomes max(denoiser, vae_decoder) instead of their sum. The
+      # reload cost on the next run is paid from the ov::cache_dir blob cache, which `cache_dir`
+      # below opts into -- without it every run re-runs full device graph compilation.
+      enable_dynamic_weights: true
+      cache_dir: "./ov_cache/denoiser_loop"
+    type: DenoiserLoopModule
+  vae_decoder:
+    device: ${device}
+    inputs:
+      - name: video_latents
+        source: denoiser_loop.video_latents
+        type: OVTensor
+      - name: lq_video
+        source: video_preprocess.raw_data
+        type: OVTensor
+      - name: video_geometry
+        source: video_preprocess.video_geometry
+        type: VecInt64
+    outputs:
+      - name: image
+        type: OVTensor
+    params:
+      model_path: "."
+      # Per-call latent chunk of the streaming tc_decoder graph. Baked into tc_decoder.xml at export
+      # time (export_flashvsr_ir --tc-chunk); stated here so a stale bundle fails at load instead of
+      # silently changing the memory profile. 1 keeps GPU memory at the minimum (~1.6 GB vs 11.3 GB
+      # for the old one-shot T=8 graph) and is also marginally faster.
+      tc_decoder_chunk_latent_frames: 1
+      # Per-run weight offload, same rationale as denoiser_loop above. The tc_decoder mem-state
+      # double buffer only has to survive the chunk loop inside one decode() call, so releasing
+      # the compiled model after run() is numerically inert.
+      enable_dynamic_weights: true
+      cache_dir: "./ov_cache/vae_decoder"
+    type: VAEDecoderModule
+  save_video:
+    inputs:
+      - name: raw_data
+        source: vae_decoder.image
+        type: OVTensor
+    outputs:
+      - name: saved_video
+        type: String
+    params:
+      filename_prefix: flashvsr_v1_1_tiny
+      output_folder: ./output
+      fps: 24
+    type: SaveVideoModule
+  pipeline_result:
+    inputs:
+      - name: image
+        source: vae_decoder.image
+        type: OVTensor
+      - name: saved_video
+        source: save_video.saved_video
+        type: String
+    type: ResultModule

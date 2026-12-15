@@ -1,0 +1,302 @@
+# Copyright (C) 2026 Intel Corporation
+#
+# FlashVSR v1.1 tiny -- LONG-VIDEO per-chunk loop with a RUNTIME-SELECTABLE output resolution.
+#
+# Same wiring as config_long_video.yaml (its header, below, describes the loop) plus two optional pipeline
+# inputs, `out_w` and `out_h` (Int, pixels), that choose the output resolution of one generate() call --
+# i.e. of one whole clip. See config_dynamic.yaml for the full semantics:
+#   * both must be multiples of `size_multiple` (128), the caller rounds up itself (1080p -> 1920x1152,
+#     720p -> 1280x768); setting only one, or a non-multiple, is an error;
+#   * 0 or no value selects video_preprocess's default target (1920x1152, i.e. 1080p) instead of
+#     config_long_video.yaml's `scale: 1.5`; a request applies to that one generate() call only.
+# denoiser_loop and vae_decoder (non-zero `target_video_*`) recompile lq_proj_in / tc_decoder for a new
+# resolution at CHUNK 0 of the new clip; the models stay resident for the clip's remaining chunks, and a
+# resolution change after chunk 0 is rejected. `video_preprocess` runs outside the loop, so out_w/out_h
+# are wired to it only -- the loop body just sees the resulting `video_geometry`.
+#
+# The 1080p default needs far more device memory than config_long_video.yaml's 1280x640 (see SCALE).
+#
+# The rest of this header is config_long_video.yaml's, unchanged.
+#
+# FlashVSR v1.1 tiny -- LONG-VIDEO form: per-chunk loop, result streamed to the application.
+#
+# Relationship to config.yaml
+# ---------------------------
+# config.yaml is the SINGLE-SHOT form: one run() denoises the whole clip into one `video_latents`
+# tensor, then one run() decodes all of it. Its peak is therefore O(total frames) in the latents
+# (and, with drop_video_output_when_streaming: false, in the assembled u8 frames).
+#
+# This config is the LOOP form. `chunk_loop` runs its body once per STREAMING CHUNK -- the exact
+# loop the reference runs, `for cur_process_idx in range(process_total_num)` in
+# diffsynth/pipelines/flashvsr_tiny_long.py. Each iteration denoises one chunk, decodes just that
+# chunk and hands its frames to the application, so neither the latents nor the decoded frames
+# ever exist for more than one chunk at a time.
+#
+# The ports that make the loop work (all optional, all wired here):
+#   denoiser_loop.cur_process_idx     <- loop-carried from denoiser_loop.next_process_idx
+#   vae_decoder.latent_frame_offset   <- denoiser_loop.latent_frame_offset
+#   vae_decoder.has_more              <- denoiser_loop.has_more_chunks  (also the loop's exit test)
+# Unwiring them reverts a module to its whole-clip behaviour, which is what keeps config.yaml
+# working unchanged.
+#
+# HOW THE RESULT LEAVES THE PIPELINE
+# ----------------------------------
+# The body has no sink module. The application hands the pipeline a `video_streamer` (port type
+# VideoStreamerVariantPtr) and `vae_decoder` delivers every decoded chunk to it, as soon as that
+# chunk is decoded, through the streamer's write(): u8 [1, 3, F, H, W], F = 21 for the first chunk
+# and 8 afterwards, in playback order. After the last chunk it calls end(), so the application can
+# finalize whatever it is producing. What it does with the chunks (display, encode, send over a
+# network, ...) is its business; yaml_pipeline_sample's `video_streamer` token saves them to an
+# .mp4 with ffmpeg.
+#
+#   pipeline_params.video_streamer      the application's streamer, declared as a pipeline input
+#   chunk_loop / chunk_params           pass it through to the loop body (matched by port NAME)
+#   vae_decoder.video_streamer          receives each chunk
+#   vae_decoder.has_more                tells vae_decoder which chunk is the last, i.e. when to end()
+#   (no save_video)                     nothing is written by the pipeline itself
+#
+# The output frame rate is not known to the pipeline (it only ever sees pixels). The application that
+# owns the streamer decides it; yaml_pipeline_sample uses the frame rate of the input video.
+#
+# If the streamer's write() returns anything but RUNNING, vae_decoder calls end() right away and
+# stops delivering chunks for that video; the loop itself still runs to completion.
+#
+# With a streamer, the `video` output of vae_decoder is left empty (drop_video_output_when_streaming
+# defaults to true), and nothing consumes it here anyway.
+#
+# For a file-writer form of this loop (SaveVideoModule in append mode, for tests and modeling
+# bring-up), see the git history of this file.
+#
+# WHAT STAYS OUTSIDE THE LOOP
+# ---------------------------
+# `video_preprocess` runs ONCE: it produces the whole clip's source-resolution u8 `raw_data` plus
+# the companion `video_geometry`, and every chunk cuts its own windows out of that same tensor.
+# LoopModule seeds the body's inputs once before the first iteration, so this costs no copying per
+# iteration.
+#
+# WHY THERE IS NO `enable_dynamic_weights` HERE
+# ---------------------------------------------
+# config.yaml sets it on denoiser_loop and vae_decoder so the engine releases each compiled model
+# right after its run(), making the peak max(denoiser, vae) instead of their sum. That is safe
+# there because the whole clip is one run().
+#
+# Inside this loop one run() is one CHUNK, and FlashVSR is a causal streaming model. Three pieces
+# of state link chunk i to chunk i+1: lq_proj_in's conv2 cache and dit's per-layer
+# cache_k/cache_v Variables (both inside the compiled models), and tc_decoder's mem-state double
+# buffer. Releasing weights per run would reset all of them at every chunk boundary. Both modules
+# therefore report supports_dynamic_weights()==false as soon as their per-chunk port is wired, so
+# the engine keeps their weights resident no matter what this file asks for.
+#
+# The cost is the smaller of the two resident models; the loop repays it many times over by
+# removing buffers that otherwise grow without bound in the video's length.
+#
+# SCALE
+# -----
+# The configured `scale: 1.5` requires substantial GPU memory. The dit KV cache is a major
+# resident allocation and is proportional to the OUTPUT area, not to the video length:
+# per layer and per k/v it is [kv_len+1, base_h*base_w, block_tokens, dim] f32
+# = [4, one_len, 128, 1536], i.e. one_len * 3 MiB, times 2 (k and v) times 30 layers
+# = one_len * 180 MiB.
+# For the 868x504 tests/test_data/480p-sc.mp4 at scale 1.5: 1302x756 -> floored to the 128 grid ->
+# 1280x640 output, so one_len = (1280/128) * (640/128) = 50 and the KV cache alone is
+# ~9000 MiB (~8.8 GiB). Model weights, activations, and the decoder require additional memory.
+# This is an estimate, not a tested minimum; lower `scale` only after confirming the resulting
+# output resolution is supported by the model and calculating its KV cache requirement.
+#
+# NOTE: vae_decoder must stay on GPU -- the exported tc_decoder graph does not compile on CPU.
+#
+# Run (720p output; out_w/out_h are optional):
+#   ./bin/intel64/Release/yaml_pipeline_sample \
+#       ./samples/config_yaml/flashvsr_v1_1_tiny/config_long_video_dynamic.yaml \
+#       "video=xxx.mp4" "seed=0" out_w=1280 out_h=768 --max-frames 41 \
+#       video_streamer --output-video ./output/flashvsr_long_video_dynamic.mp4
+
+task: video_super_resolution
+global_context:
+  model_type: flashvsr
+
+pipeline_modules:
+  pipeline_params:
+    outputs:
+      - name: video
+        type: OVTensor
+      - name: seed
+        type: Int
+      - name: video_streamer
+        type: VideoStreamerVariantPtr
+      # Optional per-run output resolution; 0 / unset selects the default resolution (see the header).
+      - name: out_w
+        type: Int
+      - name: out_h
+        type: Int
+    type: ParameterModule
+
+  # Runs ONCE for the whole clip; every chunk cuts its windows out of this one tensor.
+  video_preprocess:
+    device: ${device}
+    inputs:
+      - name: video
+        source: pipeline_params.video
+        type: OVTensor
+      - name: out_w
+        source: pipeline_params.out_w
+        type: Int
+      - name: out_h
+        source: pipeline_params.out_h
+        type: Int
+    outputs:
+      - name: raw_data
+        type: OVTensor
+      - name: video_geometry
+        type: VecInt64
+    params:
+      model_path: "."  # unused by the FlashVSR path, required by the module spec
+      # Default output resolution (1080p, both multiples of size_multiple); out_w/out_h override it per run.
+      target_width: 1920
+      target_height: 1152
+      size_multiple: 128
+      frame_multiple: 8
+      tail_repeat: 4
+      min_frames: 33
+    type: VideoPreprocessModule
+
+  chunk_loop:
+    type: LoopModule
+    inputs:
+      - name: lq_video
+        source: video_preprocess.raw_data
+        type: OVTensor
+      - name: video_geometry
+        source: video_preprocess.video_geometry
+        type: VecInt64
+      - name: seed
+        source: pipeline_params.seed
+        type: Int
+      # Reaches the body unchanged on every iteration: the same streamer object receives all chunks.
+      - name: video_streamer
+        source: pipeline_params.video_streamer
+        type: VideoStreamerVariantPtr
+    outputs:
+      # LoopModule publishes the LAST iteration's value of a body ResultModule input of the same
+      # name: the index the loop stopped at, i.e. how many chunks were processed.
+      - name: next_process_idx
+        type: Int
+    params:
+      sub_module_name: flashvsr_chunk
+      # The body reports when the last chunk has been processed; no iteration cap is needed.
+      continue_output: has_more_chunks
+      max_iterations: "0"
+      # This iteration's next_process_idx becomes the next iteration's cur_process_idx.
+      loop_carried: "next_process_idx:cur_process_idx"
+      # Unlike config_long_video.yaml, keep the body (and its compiled models) between generate() calls:
+      # a new clip restarts every piece of stream state itself at chunk 0 (lq_proj_in conv2 cache, dit KV
+      # ring, tc_decoder mem state), and lq_proj_in / tc_decoder are recompiled only when the requested
+      # resolution differs from the one currently compiled. "true" would rebuild the body, re-import dit and
+      # compile lq_proj_in / tc_decoder at the initial resolution for EVERY clip.
+      reset_between_calls: "false"
+
+  pipeline_result:
+    inputs:
+      - name: chunks_processed
+        source: chunk_loop.next_process_idx
+        type: Int
+    type: ResultModule
+
+sub_modules:
+  - name: flashvsr_chunk
+
+    chunk_params:
+      type: ParameterModule
+      outputs:
+        - name: lq_video
+          type: OVTensor
+        - name: video_geometry
+          type: VecInt64
+        - name: seed
+          type: Int
+        - name: video_streamer
+          type: VideoStreamerVariantPtr
+        # Loop-carried destination: empty on iteration 0, then fed from next_process_idx.
+        - name: cur_process_idx
+          type: Int
+
+    denoiser_loop:
+      device: ${device}
+      inputs:
+        - name: lq_video
+          source: chunk_params.lq_video
+          type: OVTensor
+        - name: video_geometry
+          source: chunk_params.video_geometry
+          type: VecInt64
+        - name: seed
+          source: chunk_params.seed
+          type: Int
+        - name: cur_process_idx
+          source: chunk_params.cur_process_idx
+          type: Int
+      outputs:
+        # This chunk only: 6 latent frames for index 0, 2 for every later index.
+        - name: video_latents
+          type: OVTensor
+        - name: latent_frame_offset
+          type: Int
+        - name: next_process_idx
+          type: Int
+        - name: has_more_chunks
+          type: Int
+      params:
+        model_path: "."
+        # NO enable_dynamic_weights -- see this file's header.
+        # INITIAL resolution lq_proj_in compiles for (video_preprocess's default target); it is recompiled
+        # at chunk 0 of a clip with a different resolution.
+        target_video_height: 1152
+        target_video_width: 1920
+      type: DenoiserLoopModule
+
+    vae_decoder:
+      device: ${device}
+      inputs:
+        - name: video_latents
+          source: denoiser_loop.video_latents
+          type: OVTensor
+        - name: lq_video
+          source: chunk_params.lq_video
+          type: OVTensor
+        - name: video_geometry
+          source: chunk_params.video_geometry
+          type: VecInt64
+        - name: latent_frame_offset
+          source: denoiser_loop.latent_frame_offset
+          type: Int
+        - name: video_streamer
+          source: chunk_params.video_streamer
+          type: VideoStreamerVariantPtr
+        # Which chunk is the last one: drives the streamer's end().
+        - name: has_more
+          source: denoiser_loop.has_more_chunks
+          type: Int
+      outputs:
+        # This chunk's frames only: 21 for index 0, 8 for every later index. Also delivered to
+        # `video_streamer`; nothing in this body consumes it.
+        - name: video
+          type: OVTensor
+      params:
+        model_path: "."
+        tc_decoder_chunk_latent_frames: 1
+        # INITIAL decoder resolution, same as denoiser_loop; re-pointed at the start of each clip.
+        target_video_height: 1152
+        target_video_width: 1920
+        # NO enable_dynamic_weights -- see this file's header.
+      type: VAEDecoderModule
+
+    chunk_result:
+      inputs:
+        # Consumed by LoopModule itself: loop_carried source, continue_output and the outer output.
+        - name: next_process_idx
+          source: denoiser_loop.next_process_idx
+          type: Int
+        - name: has_more_chunks
+          source: denoiser_loop.has_more_chunks
+          type: Int
+      type: ResultModule

@@ -102,3 +102,18 @@ if(TARGET openvino_genai_flashvsr_runtime)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
     add_test(NAME ov_genai_flashvsr_runtime_tests COMMAND ov_genai_flashvsr_runtime_tests)
 endif()
+
+# FlashVSR family through GenericPipeline (CPU, tiny IR; the full pipeline needs the real model and a GPU).
+if(TARGET openvino_genai_extension AND "flashvsr" IN_LIST GENAI_EXT_ENABLED_FAMILIES)
+    set(GENAI_EXT_FLASHVSR_TINY_IR_DIR "" CACHE PATH "Directory with the synthetic tiny FlashVSR IR (tests skip when empty)")
+    add_executable(ov_genai_flashvsr_tests families/flashvsr/flashvsr_pipeline_tests.cpp)
+    target_link_libraries(ov_genai_flashvsr_tests PRIVATE openvino::genai gtest_main)
+    target_compile_definitions(ov_genai_flashvsr_tests PRIVATE
+        GENAI_EXT_LIBRARY="$<TARGET_FILE:openvino_genai_extension>"
+        FLASHVSR_TEMPLATE_DIR="${GENAI_EXT_ROOT}/src/families/flashvsr/pipeline_templates"
+        FLASHVSR_TINY_IR_DEFAULT="${GENAI_EXT_FLASHVSR_TINY_IR_DIR}")
+    add_dependencies(ov_genai_flashvsr_tests openvino_genai_extension)
+    set_target_properties(ov_genai_flashvsr_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+    add_test(NAME ov_genai_flashvsr_tests COMMAND ov_genai_flashvsr_tests)
+endif()

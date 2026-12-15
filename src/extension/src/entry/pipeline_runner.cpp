@@ -11,6 +11,8 @@
 #include <sstream>
 
 #include "engine/environment/pipeline_environment.hpp"
+#include "engine/utils/streamer_utils.hpp"
+#include "openvino/genai/generic_pipeline.hpp"
 #include "engine/utils/yaml_utils.hpp"
 #include "openvino/core/except.hpp"
 
@@ -87,8 +89,36 @@ void apply_properties(YAML::Node& root, const ov::AnyMap& properties) {
     }
 }
 
-// Canonical scalars are int64 / double; ports are declared as Int / Float.
-ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical, const ov::pipeline::PipelineDesc& desc) {
+// The engine may keep port values after generate() returns; the canonical callback must not outlive the call.
+struct CallbackSlot {
+    ov::genai::GenericStreamerCallback callback;
+};
+
+class CallbackVideoStreamer final : public ov::genai::VideoStreamerBase {
+public:
+    explicit CallbackVideoStreamer(std::shared_ptr<CallbackSlot> slot) : m_slot(std::move(slot)) {}
+
+    ov::genai::StreamingStatus write(const ov::Tensor& frames) override {
+        if (!m_slot->callback) {
+            return ov::genai::StreamingStatus::STOP;
+        }
+        return m_slot->callback(ov::AnyMap{{"video", frames}});
+    }
+
+    void end() override {
+        if (m_slot->callback) {
+            m_slot->callback(ov::AnyMap{{"end", true}});
+        }
+    }
+
+private:
+    std::shared_ptr<CallbackSlot> m_slot;
+};
+
+// Canonical scalars are int64 / double / callbacks; ports are declared as Int / Float / VideoStreamerVariantPtr.
+ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical,
+                            const ov::pipeline::PipelineDesc& desc,
+                            std::vector<std::shared_ptr<CallbackSlot>>& slots) {
     ov::AnyMap result = canonical;
     for (const auto& [name, module] : desc.main_pipeline_desc) {
         if (module->type_name != ov::pipeline::kParameterModuleTypeName) continue;
@@ -99,6 +129,13 @@ ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical, const ov::pipeline::Pip
                 it->second = ov::Any(static_cast<int>(it->second.as<int64_t>()));
             } else if (port.dt_type == ov::pipeline::DataType::Float && it->second.is<double>()) {
                 it->second = ov::Any(static_cast<float>(it->second.as<double>()));
+            } else if (port.dt_type == ov::pipeline::DataType::VideoStreamerVariantPtr &&
+                       it->second.is<ov::genai::GenericStreamerCallback>()) {
+                auto slot = std::make_shared<CallbackSlot>();
+                slot->callback = it->second.as<ov::genai::GenericStreamerCallback>();
+                slots.push_back(slot);
+                std::shared_ptr<ov::genai::VideoStreamerBase> streamer = std::make_shared<CallbackVideoStreamer>(slot);
+                it->second = ov::Any(std::make_shared<ov::genai::VideoStreamerVariant>(std::move(streamer)));
             }
         }
     }
@@ -132,7 +169,14 @@ PipelineRunner::PipelineRunner(const std::filesystem::path& models_path,
 }
 
 ov::AnyMap PipelineRunner::generate(const ov::AnyMap& canonical_inputs) {
-    ov::AnyMap inputs = to_engine_inputs(canonical_inputs, *m_desc);
+    std::vector<std::shared_ptr<CallbackSlot>> slots;
+    ov::AnyMap inputs = to_engine_inputs(canonical_inputs, *m_desc, slots);
+    struct SlotCleaner {
+        std::vector<std::shared_ptr<CallbackSlot>>& slots;
+        ~SlotCleaner() {
+            for (auto& slot : slots) slot->callback = nullptr;
+        }
+    } cleaner{slots};
     m_impl->generate(inputs);
     return m_impl->get_outputs();
 }
