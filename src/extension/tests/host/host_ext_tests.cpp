@@ -265,6 +265,8 @@ TEST_F(HostExtensionTest, EmptyOutputTensorIsDropped) {
     ov::genai::GenericPipeline pipe(dir, "CPU");
     auto out = pipe.generate(ov::AnyMap{{"empty_tensor", true}});
     EXPECT_EQ(out.count("empty"), 0u);
+    auto out2 = pipe.generate(ov::AnyMap{{"empty_any", true}});
+    EXPECT_EQ(out2.count("emptyany"), 0u);
 }
 
 TEST_F(HostExtensionTest, NonCanonicalOutputIsRejected) {

@@ -1,0 +1,108 @@
+# Copyright (C) 2026 Intel Corporation
+
+task: video_super_resolution
+global_context:
+  model_type: flashvsr
+pipeline_modules:
+  pipeline_params:
+    outputs:
+      - name: video
+        type: OVTensor
+      - name: seed
+        type: Int
+    type: ParameterModule
+  video_preprocess:
+    device: ${device}
+    inputs:
+      - name: video
+        source: pipeline_params.video
+        type: OVTensor
+    outputs:
+      - name: raw_data
+        type: OVTensor
+      # Companion to `raw_data`: the bicubic upscale + centre crop each consumer applies to the
+      # windows it cuts. `raw_data` is now the SOURCE-resolution u8 clip (~50 MB) rather than the
+      # upscaled f32 one (~3.2 GB at 1920x1152x121) -- the upscale happens per window, inside each
+      # consumer's gather graph, which is bit-exact and keeps the big clip out of the peak.
+      - name: video_geometry
+        type: VecInt64
+    params:
+      model_path: "."  # unused by the FlashVSR path, required by the module spec
+      # Upscale target: either a uniform factor via `scale`, or a direct pixel resolution via
+      # `target_width`/`target_height` (set both together; independent horizontal/vertical scale
+      # factors are then allowed). `target_width`/`target_height` take precedence when set.
+      # scale: 2.5
+      target_width: 2560
+      target_height: 1536
+      size_multiple: 128
+      frame_multiple: 8
+      tail_repeat: 4
+      min_frames: 33                     # fixed 2-chunk `tiny` schedule
+    type: VideoPreprocessModule
+  denoiser_loop:
+    device: ${device}
+    inputs:
+      - name: lq_video
+        source: video_preprocess.raw_data
+        type: OVTensor
+      - name: video_geometry
+        source: video_preprocess.video_geometry
+        type: VecInt64
+      - name: seed
+        source: pipeline_params.seed
+        type: Int
+    outputs:
+      - name: video_latents
+        type: OVTensor
+    params:
+      model_path: "."
+      enable_dynamic_weights: true
+      cache_dir: "./ov_cache/denoiser_loop"
+      target_video_height: 1536
+      target_video_width: 2560
+    type: DenoiserLoopModule
+  vae_decoder:
+    device: ${device}
+    inputs:
+      - name: video_latents
+        source: denoiser_loop.video_latents
+        type: OVTensor
+      - name: lq_video
+        source: video_preprocess.raw_data
+        type: OVTensor
+      - name: video_geometry
+        source: video_preprocess.video_geometry
+        type: VecInt64
+    outputs:
+      - name: video
+        type: OVTensor
+    params:
+      model_path: "."
+      tc_decoder_chunk_latent_frames: 1
+      enable_dynamic_weights: true
+      cache_dir: "./ov_cache/vae_decoder"
+      target_video_height: 1536
+      target_video_width: 2560
+    type: VAEDecoderModule
+  save_video:
+    inputs:
+      - name: raw_data
+        source: vae_decoder.video
+        type: OVTensor
+    outputs:
+      - name: saved_video
+        type: String
+    params:
+      filename_prefix: flashvsr_v1_1_tiny
+      output_folder: ./output
+      fps: 24
+    type: SaveVideoModule
+  pipeline_result:
+    inputs:
+      - name: video
+        source: vae_decoder.video
+        type: OVTensor
+      - name: saved_video
+        source: save_video.saved_video
+        type: String
+    type: ResultModule

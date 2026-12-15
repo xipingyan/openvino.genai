@@ -71,8 +71,8 @@ ov::AnyMap canonicalize_map(const ov::AnyMap& map, const std::string& path, cons
     ov::AnyMap result;
     for (const auto& [key, item] : map) {
         const std::string item_path = path.empty() ? key : path + "." + key;
-        if (ctx.outputs && item.is<ov::Tensor>() && !item.as<ov::Tensor>()) {
-            continue;  // empty tensor means "not produced" (e.g. streaming mode)
+        if (ctx.outputs && (item.empty() || (item.is<ov::Tensor>() && !item.as<ov::Tensor>()))) {
+            continue;  // empty value / tensor means "not produced" (e.g. streaming mode)
         }
         result.emplace(key, canonicalize_any(item, item_path, ctx));
     }

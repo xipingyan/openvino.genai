@@ -80,6 +80,8 @@ public:
                 out["tensor"] = t;
             } else if (key == "empty_tensor") {
                 out["empty"] = ov::Tensor();
+            } else if (key == "empty_any") {
+                out["emptyany"] = ov::Any();
             } else if (key == "bad_output") {
                 out["bad"] = NotCanonical{};
             } else if (key == "callback_output") {
