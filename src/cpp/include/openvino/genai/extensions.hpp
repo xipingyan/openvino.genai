@@ -12,6 +12,7 @@
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/extension.hpp"
+#include "openvino/genai/visibility.hpp"
 
 namespace ov {
 namespace genai {
@@ -54,6 +55,19 @@ inline std::pair<std::string, ov::Any> extensions(const std::vector<std::shared_
         std::vector<std::variant<std::filesystem::path, std::shared_ptr<ov::Extension>>>{extension_list.begin(),
                                                                                          extension_list.end()});
 }
+
+/**
+ * @brief Loads an extension library explicitly. The library may be an OpenVINO runtime extension, a GenAI extension
+ * or both; GenAI extensions become available to ov::genai::GenericPipeline. Calling it again with the same path is a
+ * no-op. Throws ov::Exception and leaves no state behind if the library is rejected.
+ */
+OPENVINO_GENAI_EXPORTS void add_extension(const std::filesystem::path& library_path);
+
+/** @brief Adds an ov::Extension object to the OpenVINO Core used by GenAI pipelines. */
+OPENVINO_GENAI_EXPORTS void add_extension(const std::shared_ptr<ov::Extension>& extension);
+
+/** @brief Adds ov::Extension objects to the OpenVINO Core used by GenAI pipelines. */
+OPENVINO_GENAI_EXPORTS void add_extension(const std::vector<std::shared_ptr<ov::Extension>>& extensions);
 
 }  // namespace genai
 }  // namespace ov

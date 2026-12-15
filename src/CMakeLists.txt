@@ -87,3 +87,8 @@ endif()
 if(ENABLE_JS)
     add_subdirectory(js)
 endif()
+
+option(ENABLE_GENAI_EXTENSION "Build GenAI extension library, tests and tools" OFF)
+if(ENABLE_GENAI_EXTENSION)
+    add_subdirectory(extension)
+endif()
