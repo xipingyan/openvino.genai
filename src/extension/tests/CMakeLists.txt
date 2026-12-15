@@ -86,3 +86,19 @@ if(TARGET openvino_genai_extension AND GENAI_EXT_WITH_DEMO_FAMILY)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
     add_test(NAME ov_genai_ext_tests COMMAND ov_genai_ext_tests)
 endif()
+
+# FlashVSR runtime library tests (CPU only, no model data).
+if(TARGET openvino_genai_flashvsr_runtime)
+    add_executable(ov_genai_flashvsr_runtime_tests
+        families/flashvsr/flashvsr_runtime_schedule_test.cpp
+        families/flashvsr/modeling_flashvsr_adain.cpp
+        families/flashvsr/modeling_flashvsr_adain_u8.cpp
+        families/flashvsr/modeling_flashvsr_config.cpp
+        families/flashvsr/modeling_flashvsr_dynamic_block_mask_test.cpp
+        families/flashvsr/modeling_flashvsr_legal_shape_test.cpp
+        families/flashvsr/modeling_flashvsr_time_gather.cpp)
+    target_link_libraries(ov_genai_flashvsr_runtime_tests PRIVATE openvino_genai_flashvsr_runtime gtest_main)
+    set_target_properties(ov_genai_flashvsr_runtime_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+    add_test(NAME ov_genai_flashvsr_runtime_tests COMMAND ov_genai_flashvsr_runtime_tests)
+endif()

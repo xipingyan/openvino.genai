@@ -46,6 +46,7 @@ set_target_properties(openvino_genai_extension_engine PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON)
 
 include(cmake/families.cmake)
+include(cmake/flashvsr_runtime.cmake)
 
 add_library(openvino_genai_extension SHARED
     src/entry/extension_entry.cpp
