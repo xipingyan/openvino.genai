@@ -13,7 +13,7 @@ auto out = pipe.generate({{"video", u8_tensor_FHW3}, {"seed", 0}, {"video_stream
 Both libraries must be built against the same OpenVINO build as the host. Nothing is loaded implicitly.
 
 Build: `-DENABLE_GENAI_EXTENSION=ON` (add `-DENABLE_PYTHON=ON` for the Python tests). Rules and layout:
-[AGENTS.md](AGENTS.md). Design: `design_doc/genai_extension_design_v3.md`.
+[AGENTS.md](AGENTS.md).
 
 Pipeline properties (`GenericPipeline` constructor): `pipeline_config` (yaml name inside the model directory, default
 `pipeline.yaml`), `cache_dir` (prefix for every module that declares a `cache_dir` param), `<module>.<param>`

@@ -1,6 +1,6 @@
 # extension_host (GenAI extension host layer)
 
-Host side of `ov::genai::add_extension()` and `ov::genai::GenericPipeline`. See `design_doc/genai_extension_design_v3.md`.
+Host side of `ov::genai::add_extension()` and `ov::genai::GenericPipeline`.
 
 Rules (G1, G3, G14):
 - Everything here is new code. Do not change function bodies of existing pipelines from this directory's PRs.
