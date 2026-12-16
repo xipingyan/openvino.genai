@@ -1,6 +1,6 @@
 # GenAI extension (`src/extension`)
 
-Design: `design_doc/genai_extension_design_v3.md`. The host layer lives in `src/cpp/src/extension_host/`; this directory
+The host layer lives in `src/cpp/src/extension_host/`; this directory
 is the extension library `libopenvino_genai_extension.so`, its engine, families and tests.
 
 ## Rules (checked by `tools/check_purity.py`)

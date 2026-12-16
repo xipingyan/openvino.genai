@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
-"""Runs a FlashVSR bundle through ov_genai.GenericPipeline. Video decode / encode uses the external ffmpeg.
+"""Runs a FlashVSR bundle through ov_genai.GenericPipeline. The input video is decoded with the external ffmpeg; the
+output video is written with OpenCV (MJPG in an AVI container, as in samples/python/video_generation/video_utils.py).
 
-  generic_pipeline.py --bundle DIR --input in.mp4 --output out.mp4 --ov-extension libopenvino_runtime_extension.so \
+  generic_pipeline.py --bundle DIR --input in.mp4 --output out.avi --ov-extension libopenvino_runtime_extension.so \
       --genai-extension libopenvino_genai_extension.so [--device GPU] [--seed 0] [--max-frames 121] [--no-stream]
 """
 
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import time
 
+import cv2
 import numpy as np
 
 
@@ -26,7 +28,7 @@ def import_genai(py_dir):
 
 def probe(path):
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,r_frame_rate",
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,avg_frame_rate",
          "-of", "csv=p=0", path], check=True, capture_output=True, text=True).stdout.strip().split(",")
     num, den = out[2].split("/")
     return int(out[0]), int(out[1]), float(num) / float(den)
@@ -34,7 +36,8 @@ def probe(path):
 
 def decode(path, max_frames):
     width, height, fps = probe(path)
-    cmd = ["ffmpeg", "-v", "error", "-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24"]
+    # rawvideo's default sync duplicates / drops frames of variable frame rate videos; keep one frame per decoded frame.
+    cmd = ["ffmpeg", "-v", "error", "-i", path, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24"]
     if max_frames:
         cmd += ["-frames:v", str(max_frames)]
     raw = subprocess.run(cmd + ["-"], check=True, capture_output=True).stdout
@@ -44,27 +47,27 @@ def decode(path, max_frames):
 
 class Encoder:
     def __init__(self, path, fps, raw_path=None):
-        self.path, self.fps, self.proc = path, fps, None
+        self.path, self.fps, self.writer = path, fps, None
         self.raw = open(raw_path, "wb") if raw_path else None
         self.frames = 0
 
     def write(self, video):  # u8 [1, 3, F, H, W]
-        frames = np.ascontiguousarray(video[0].transpose(1, 2, 3, 0))  # [F, H, W, 3]
-        if self.proc is None:
+        frames = np.ascontiguousarray(video[0].transpose(1, 2, 3, 0))  # [F, H, W, 3] RGB
+        if self.writer is None:
             h, w = frames.shape[1:3]
-            self.proc = subprocess.Popen(
-                ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r",
-                 str(self.fps), "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "12", self.path],
-                stdin=subprocess.PIPE)
-        self.proc.stdin.write(frames.tobytes())
+            fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+            self.writer = cv2.VideoWriter(self.path, cv2.CAP_OPENCV_MJPEG, fourcc, self.fps, (w, h))
+            if not self.writer.isOpened():
+                raise RuntimeError(f"VideoWriter failed to open: {self.path}")
+        for frame in frames:
+            self.writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
         if self.raw:
             self.raw.write(frames.tobytes())
         self.frames += frames.shape[0]
 
     def close(self):
-        if self.proc:
-            self.proc.stdin.close()
-            self.proc.wait()
+        if self.writer:
+            self.writer.release()
         if self.raw:
             self.raw.close()
 
@@ -104,10 +107,12 @@ def main():
                 encoder.write(chunk["video"])
             return ov_genai.StreamingStatus.RUNNING
         inputs["video_streamer"] = on_chunk
-    out = pipe.generate(inputs)
-    if out.get("video") is not None:
-        encoder.write(out["video"])
-    encoder.close()
+    try:
+        out = pipe.generate(inputs)
+        if out.get("video") is not None:
+            encoder.write(out["video"])
+    finally:
+        encoder.close()
     print(f"generate={time.time() - t1:.1f}s output_frames={encoder.frames} -> {args.output}")
 
 
