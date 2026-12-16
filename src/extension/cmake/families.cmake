@@ -36,7 +36,7 @@ foreach(_name IN LISTS GENAI_EXT_FAMILY_NAMES)
     list(APPEND GENAI_EXT_ENABLED_FAMILIES "${_name}")
     include("${GENAI_EXT_ROOT}/src/families/${_name}/family.cmake")
     string(APPEND FAMILY_DECLARATIONS
-        "namespace ov::pipeline { class ModuleFactory; }\nnamespace ov::genai::pipeline::ext { void register_${_name}(ov::pipeline::ModuleFactory&); }\n")
+        "namespace ov::pipeline { class ModuleRegistrar; }\nnamespace ov::genai::pipeline::ext { void register_${_name}(ov::pipeline::ModuleRegistrar&); }\n")
     set(_task_list "")
     foreach(_task IN LISTS _family_${_name}_tasks)
         string(APPEND _task_list "\"${_task}\", ")

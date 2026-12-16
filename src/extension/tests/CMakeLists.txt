@@ -96,6 +96,13 @@ if(TARGET openvino_genai_extension AND GENAI_EXT_WITH_DEMO_FAMILY)
     endif()
 endif()
 
+# Capability layer tests (CPU only, no model data).
+add_executable(ov_genai_capability_tests capabilities/capability_registry_tests.cpp)
+target_link_libraries(ov_genai_capability_tests PRIVATE openvino_genai_extension_capabilities gtest_main)
+set_target_properties(ov_genai_capability_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+add_test(NAME ov_genai_capability_tests COMMAND ov_genai_capability_tests)
+
 # FlashVSR runtime library tests (CPU only, no model data).
 if(TARGET openvino_genai_flashvsr_runtime)
     add_executable(ov_genai_flashvsr_runtime_tests

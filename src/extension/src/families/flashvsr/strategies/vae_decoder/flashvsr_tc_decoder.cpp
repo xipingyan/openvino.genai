@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "families/flashvsr/modules/flashvsr_tc_decoder.hpp"
+#include "families/flashvsr/strategies/vae_decoder/flashvsr_tc_decoder.hpp"
 
 #include "engine/core/logger.hpp"
 #include "engine/utils/profiler.hpp"

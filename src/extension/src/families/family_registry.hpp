@@ -7,7 +7,9 @@
 #include <string>
 #include <vector>
 
-#include "pipeline/engine/registry/module_factory.hpp"
+namespace ov::pipeline {
+class ModuleRegistrar;
+}
 
 namespace ov {
 namespace genai {
@@ -18,7 +20,7 @@ namespace ext {
 struct FamilyDescriptor {
     std::string name;
     std::vector<std::string> tasks;
-    void (*register_modules)(ov::pipeline::ModuleFactory&);
+    void (*register_family)(ov::pipeline::ModuleRegistrar&);
 };
 
 /// Generated from families.yaml at configure time.

@@ -16,18 +16,46 @@ is the extension library `libopenvino_genai_extension.so`, its engine, families 
   similar settings are per `compile_model` properties.
 - G12: CMake sources are listed explicitly (no `file(GLOB)`).
 - G14: `pipeline.yaml` must not name libraries; libraries are loaded only by `ov::genai::add_extension()`.
+- G15: dependencies point upwards only: `engine` <- `modules/common` <- `capabilities` <- `families`. A lower layer never
+  includes a higher one; a capability never names a model.
 
 ## Layout
 
 - `src/engine`, `src/modules/common`: YAML pipeline engine (ported from openvino.pipeline.mx) and task independent modules.
+- `src/capabilities/<category>/<capability>`: module types (YAML `type`) whose lifecycle, port contract and spec composition
+  are owned by core. Models plug in; see below. Core maintained, changes are separate commits.
 - `src/entry`: handshake entry point, `ComposablePipelineProvider`, `PipelineRunner`.
-- `src/families/<name>`: model families. `families.yaml` -> `cmake/families.cmake` generates `register_families.cpp`.
-- `tests/`: host tests with `fixtures/mock_extension`, black-box tests of the real library (`families/*`).
+- `src/families/<name>`: model families, owned by the model team. `families.yaml` -> `cmake/families.cmake` generates
+  `register_families.cpp`. A family holds `strategies/<capability>/` (its implementations of capabilities), `modules/` (module
+  types only this family uses), `runtime/`, `pipeline_templates/`.
+- `tests/`: host tests with `fixtures/mock_extension`, capability tests, black-box tests of the real library (`families/*`).
+
+## Capabilities and strategies
+
+A capability (e.g. `VAEDecoderModule`) is one `CapabilityModule` class shared by every model: it implements `IBaseModule`
+(ports, dynamic weights, session reset) and forwards the model dependent hooks to a `CapabilityStrategy`. The strategy for a
+module is chosen by the descriptor's `model_type` (the engine copies `global_context.model_type` into every module).
+
+- Core declares the capability with its common spec: only the ports/params every model honors (`capabilities/*/*/*.cpp`).
+- A family registers a strategy: `registrar.add_specialization<MyStrategy>(kVaeDecoderCapability)` in `register_<name>()`.
+  The strategy declares `static constexpr const char* kModelType`, `explicit MyStrategy(ModuleHost&)`, optional
+  `static void extend_spec(ModuleSpec&)` (what only this model adds) and `static bool serves(const std::string&)`.
+- A strategy never derives from `IBaseModule`; it uses `ModuleHost` (descriptor, core, ports, `prepare_inputs()`).
+- The descriptor is validated against the row's spec (common + `extend_spec`) before the module exists, and an unknown
+  `model_type` lists the registered ones. The registry is built per pipeline runner, so there is no global state (G10).
+- A module type that only one family uses stays family private: `registrar.add_module<Module>("Type")`. Type names are
+  unique in a runner's factory, a duplicate throws, so two families of one task cannot both register the same type.
+
+Promote to a capability only when a second family needs the same contract (rule of two). A module whose ports and lifecycle
+differ from every other model's beyond additions is not a specialization: keep it private under its own type name.
+Tasks (shared pipeline templates) and components (shared algorithms) get their own directories on the same rule; there are
+none yet.
 
 ## Adding a family
 
 1. Row in `families.yaml` (`name`, `tasks`, `status`).
 2. `src/families/<name>/family.cmake` (append sources to `GENAI_EXT_FAMILY_SOURCES`) and `register.cpp` defining
-   `ov::genai::pipeline::ext::register_<name>(ov::pipeline::ModuleFactory&)`.
-3. Modules derive from `ov::pipeline::IBaseModule`; see `families/demo_scale_add`.
+   `ov::genai::pipeline::ext::register_<name>(ov::pipeline::ModuleRegistrar&)`.
+3. Implement the capabilities you can as strategies (see `families/flashvsr/strategies`); the rest are private modules
+   derived from `ov::pipeline::IBaseModule` (see `families/demo_scale_add`).
 4. A model directory contains `pipeline.yaml` with a top level `task:`; `${device}` is replaced by the constructor's device.

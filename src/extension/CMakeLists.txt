@@ -50,13 +50,32 @@ set_target_properties(openvino_genai_extension_engine PROPERTIES
 include(cmake/families.cmake)
 include(cmake/flashvsr_runtime.cmake)
 
+# Capability layer: module types whose model dependent part families plug in (see AGENTS.md).
+set(GENAI_EXT_CAPABILITY_SOURCES
+    src/capabilities/capability.cpp
+    src/capabilities/capability_module.cpp
+    src/capabilities/capability_registry.cpp
+    src/capabilities/module_registrar.cpp
+    src/capabilities/register_capabilities.cpp
+    src/capabilities/generation/denoiser_loop/denoiser_loop.cpp
+    src/capabilities/generation/vae_decoder/vae_decoder.cpp
+    src/capabilities/preprocess/video_preprocess/video_preprocess.cpp)
+
+add_library(openvino_genai_extension_capabilities STATIC ${GENAI_EXT_CAPABILITY_SOURCES})
+target_link_libraries(openvino_genai_extension_capabilities PUBLIC openvino_genai_extension_engine)
+set_target_properties(openvino_genai_extension_capabilities PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+
 add_library(openvino_genai_extension SHARED
     src/entry/extension_entry.cpp
     src/entry/composable_provider.cpp
     src/entry/pipeline_runner.cpp
     ${GENAI_EXT_FAMILY_SOURCES})
 target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
-target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_engine)
+target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_capabilities
+                      openvino_genai_extension_engine)
 set_target_properties(openvino_genai_extension PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON

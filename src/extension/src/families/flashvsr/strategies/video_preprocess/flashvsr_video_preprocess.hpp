@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// FlashVSR video preprocessing (YAML module type `VideoPreprocessModule`).
+// FlashVSR strategy of the `VideoPreprocessModule` capability (model_type `flashvsr`).
 //
 // Converts the canonical decoded-video layout (`[F, H, W, 3]` u8 RGB) into the NCTHW clip the denoiser and
 // tc_decoder consume -- `(1, 3, F', H, W)` u8, still at SOURCE resolution -- plus the `video_geometry` vector that
@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include "engine/core/module_base.hpp"
+#include "capabilities/capability.hpp"
 #include "engine/schema/module_spec.hpp"
 
 #include <cstddef>
@@ -24,11 +24,15 @@ namespace ov {
 namespace pipeline {
 namespace flashvsr {
 
-class VideoPreprocessModule : public IBaseModule {
-    DeclareModuleConstructor(VideoPreprocessModule);
-
+class FlashvsrVideoPreprocess final : public CapabilityStrategy {
 public:
-    static const ModuleSpec& get_spec();
+    static constexpr const char* kModelType = "flashvsr";
+
+    /// Everything FlashVSR adds to the capability's common spec.
+    static void extend_spec(ModuleSpec& spec);
+
+    explicit FlashvsrVideoPreprocess(ModuleHost& host);
+    ~FlashvsrVideoPreprocess() override;
 
     /// Resolves/validates params only; this module owns no model.
     bool initialize() override;
@@ -36,6 +40,8 @@ public:
     /// `raw_data` is allocated and filled by this module and no compiled model is involved, so the engine's detach
     /// clone would only duplicate the source clip.
     bool outputs_need_detach() const override;
+
+    void run() override;
 
 private:
     /// Pre-crop upscaled size for a `[src_h, src_w]` frame: a non-zero `requested_*` (runtime `out_w`/`out_h`) wins,
@@ -56,6 +62,7 @@ private:
 
     void clear_outputs();
 
+    ModuleHost& m_host;
     double m_scale = 4.0;
     size_t m_target_width = 0;   // 0 == unset; use `scale` instead
     size_t m_target_height = 0;  // 0 == unset; use `scale` instead

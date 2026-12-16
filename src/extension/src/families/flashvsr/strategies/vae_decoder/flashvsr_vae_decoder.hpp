@@ -1,12 +1,12 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// FlashVSR VAE decoder (YAML module type `VAEDecoderModule`): decodes the denoiser's latents with the streaming
-// `tc_decoder` (see flashvsr_tc_decoder.hpp) and optionally delivers the frames to a video streamer.
+// FlashVSR strategy of the `VAEDecoderModule` capability (model_type `flashvsr`): decodes the denoiser's latents with
+// the streaming `tc_decoder` (see flashvsr_tc_decoder.hpp) and optionally delivers the frames to a video streamer.
 
 #pragma once
 
-#include "engine/core/module_base.hpp"
+#include "capabilities/capability.hpp"
 #include "engine/schema/module_spec.hpp"
 #include "pipeline/engine/utils/genai_streamer_types.hpp"
 
@@ -23,11 +23,15 @@ namespace ov::pipeline::flashvsr {
 
 class FlashvsrTcDecoder;
 
-class VAEDecoderModule : public IBaseModule {
-    DeclareModuleConstructor(VAEDecoderModule);
-
+class FlashvsrVaeDecoder final : public CapabilityStrategy {
 public:
-    static const ModuleSpec& get_spec();
+    static constexpr const char* kModelType = "flashvsr";
+
+    /// Everything FlashVSR adds to the capability's common spec.
+    static void extend_spec(ModuleSpec& spec);
+
+    explicit FlashvsrVaeDecoder(ModuleHost& host);
+    ~FlashvsrVaeDecoder() override;
 
     /// Descriptor/param resolution only; the decoder is compiled by acquire_weights().
     bool initialize() override;
@@ -39,23 +43,20 @@ public:
     void release_weights() override;
     bool outputs_need_detach() const override;
 
-    // Decodes, publishes 'video', and forwards the result to the optional 'video_streamer' input (`run()`, declared
-    // by DeclareModuleConstructor).
+    // Decodes, publishes 'video', and forwards the result to the optional 'video_streamer' input.
     // With `drop_video_output_when_streaming` (default true) and an active streamer 'video' is left EMPTY, and a
     // whole-clip run does not even assemble the clip: its frames are streamed one decoder call at
     // a time (see FlashvsrTcDecoder::decode's `on_frames`).
+    void run() override;
 
-protected:
+private:
     // Frame sink of FlashvsrTcDecoder::decode (same type as FlashvsrTcDecoder::FrameSink): receives
     // each piece of frames, returns false to stop decoding.
     using FrameSink = std::function<bool(const ov::Tensor&)>;
 
     // Decodes this run's inputs. With a sink the frames are streamed to it and the returned tensor
-    // is empty; without one the whole (chunk's) frames are returned. A seam for tests.
-    virtual ov::Tensor decode_clip(const FrameSink* on_frames);
-
-private:
-    friend struct VAEDecoderModuleFlashvsrTestAccess;
+    // is empty; without one the whole (chunk's) frames are returned.
+    ov::Tensor decode_clip(const FrameSink* on_frames);
 
     // 0 for an empty/undeclared 'latent_frame_offset' (whole clip, or the first chunk).
     int64_t current_latent_frame_offset();
@@ -67,6 +68,7 @@ private:
     void run_streaming_whole_clip(const genai::VideoStreamerVariant& streamer);
     void end_stream(const genai::VideoStreamerVariant& streamer, const std::string& write_error = {});
 
+    ModuleHost& m_host;
     std::shared_ptr<FlashvsrTcDecoder> m_decoder;
     // Resolved once in initialize(); acquire_weights() can then reload without re-reading
     // the descriptor during an engine-owned run.

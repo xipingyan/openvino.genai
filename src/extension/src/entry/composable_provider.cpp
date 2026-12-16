@@ -9,6 +9,8 @@
 #include <algorithm>
 
 #include "entry/pipeline_runner.hpp"
+#include "capabilities/module_registrar.hpp"
+#include "capabilities/register_capabilities.hpp"
 #include "modules/common/register_common_modules.hpp"
 #include "openvino/core/except.hpp"
 
@@ -61,9 +63,12 @@ std::unique_ptr<spi::IGenericRunner> ComposablePipelineProvider::create_runner(
     OPENVINO_ASSERT(m_tasks.count(task), "task '", task, "' is not served by this extension");
     auto factory = std::make_shared<ov::pipeline::ModuleFactory>();
     ov::pipeline::register_common_modules(*factory);
+    // Capabilities first: a family only plugs its model_type into them.
+    ov::pipeline::ModuleRegistrar registrar(*factory);
+    ov::pipeline::register_builtin_capabilities(registrar);
     for (const auto& family : m_families) {
         if (std::find(family.tasks.begin(), family.tasks.end(), task) != family.tasks.end()) {
-            family.register_modules(*factory);
+            family.register_family(registrar);
         }
     }
     return std::make_unique<PipelineRunner>(models_path, device, canonical_props, *m_host, std::move(factory));

@@ -151,6 +151,8 @@ def check_extension_sources():
                 errors.append(f"G8: {rel} includes family '{m.group(1)}' from outside it")
         if owner is None and re.search(r'#\s*include\s+"families/(?!family_registry\.hpp)', text):
             errors.append(f"G8: engine / entry file {rel} includes a family")
+        if rel.startswith(("engine/", "modules/")) and re.search(r'#\s*include\s+"capabilities/', text):
+            errors.append(f"G15: {rel} is below the capability layer but includes it")
     return errors
 
 

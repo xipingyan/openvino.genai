@@ -1,8 +1,8 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// FlashVSR denoiser (YAML module type `DenoiserLoopModule`): host-side driver, a thin wrapper around
-// `ov::pipeline::modeling::models::run_flashvsr_streaming_chunks()` (the streaming schedule lives in
+// FlashVSR strategy of the `DenoiserLoopModule` capability (model_type `flashvsr`): host-side driver, a thin wrapper
+// around `ov::pipeline::modeling::models::run_flashvsr_streaming_chunks()` (the streaming schedule lives in
 // `families/flashvsr/runtime/flashvsr_streaming_runtime.{hpp,cpp}`). `FlashvsrDenoiser` only owns the compiled
 // models and the rope-table load, so it can be constructed once at `acquire_weights()` time and reused per request.
 //
@@ -13,7 +13,7 @@
 //   <model_path>/config.json
 #pragma once
 
-#include "engine/core/module_base.hpp"
+#include "capabilities/capability.hpp"
 #include "engine/schema/module_spec.hpp"
 #include "families/flashvsr/runtime/modeling_flashvsr_time_gather.hpp"
 
@@ -141,7 +141,7 @@ public:
     //
     // This is a MEMORY hook, not a correctness one: `run_chunk(0)` recreates all of that state
     // unconditionally, so a run that is never reset still restarts cleanly. The owning module calls
-    // it right after the LAST chunk of a streaming run (`DenoiserLoopModule::run()`), where
+    // it right after the LAST chunk of a streaming run (`FlashvsrDenoiserLoop::run()`), where
     // it frees the dominant allocation of the per-chunk path -- the `dit` request's windowed KV ring
     // buffer, which is sized by the OUTPUT area and is several GB at production resolutions. Without
     // it that buffer would stay resident until the next run's chunk 0, because per-chunk mode turns
@@ -223,11 +223,15 @@ private:
 
 // `model_path` names the pre-exported IR bundle documented at the top of this file; the denoising schedule itself
 // lives in the runtime (`run_flashvsr_streaming_chunks`), driven by the `FlashvsrDenoiser` above.
-class DenoiserLoopModule : public IBaseModule {
-    DeclareModuleConstructor(DenoiserLoopModule);
-
+class FlashvsrDenoiserLoop final : public CapabilityStrategy {
 public:
-    static const ModuleSpec& get_spec();
+    static constexpr const char* kModelType = "flashvsr";
+
+    /// Everything FlashVSR adds to the capability's common spec.
+    static void extend_spec(ModuleSpec& spec);
+
+    explicit FlashvsrDenoiserLoop(ModuleHost& host);
+    ~FlashvsrDenoiserLoop() override;
 
     /// Descriptor/param resolution only -- the bundle load lives in acquire_weights(), which the
     /// engine calls once right after this when the module keeps the legacy lifetime, or before
@@ -239,6 +243,7 @@ public:
     bool acquire_weights() override;
     void release_weights() override;
     bool outputs_need_detach() const override;
+    void run() override;
 
 private:
     /// Writes `value` to `port_name` when the YAML declared that output; every port this serves is optional.
@@ -265,6 +270,7 @@ private:
     // a fresh InferRequest per run(), see FlashvsrDenoiser above) + the rope-table load; built by
     // acquire_weights() (NOT initialize()) and dropped again by release_weights() when per-run
     // offload is enabled.
+    ModuleHost& m_host;
     std::unique_ptr<FlashvsrDenoiser> m_denoiser;
     // NOTE: there are deliberately no `sparse_ratio`/`local_range`/`kv_ratio` members (and no YAML
     // params for them). They are structural properties of the bundle, so `FlashvsrDenoiser` reads

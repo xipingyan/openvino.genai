@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "families/flashvsr/modules/denoiser_loop_module.hpp"
+#include "families/flashvsr/strategies/denoiser_loop/flashvsr_denoiser_loop.hpp"
 
 #include "engine/core/logger.hpp"
 #include "engine/utils/compile_cache_resolver.hpp"
@@ -601,20 +601,16 @@ ov::Tensor FlashvsrDenoiser::run_chunk(const ov::Tensor& lq_video,
 }
 
 // ---------------------------------------------------------------------------------------------
-// DenoiserLoopModule
+// FlashvsrDenoiserLoop
 // ---------------------------------------------------------------------------------------------
 
-namespace {
-
-ModuleSpec build_spec() {
-    ModuleSpec spec("DenoiserLoopModule", "denoiser_loop");
+void FlashvsrDenoiserLoop::extend_spec(ModuleSpec& spec) {
     spec.add_input("seed", {DataType::Int}, true, "noise generator seed (default 0)");
     spec.add_output("video_latents",
                     {DataType::OVTensor},
                     true,
                     "streamed target-video latents (whole clip, or one chunk in per-chunk mode), feeds "
                     "VAEDecoderModule");
-    spec.add_param("model_path", "model", false, "Path to the model file or directory containing the model");
     spec.add_input("lq_video",
                    {DataType::OVTensor},
                    true,
@@ -687,33 +683,14 @@ ModuleSpec build_spec() {
     // degrades output quality with no error. This matches how the two neighbouring fields of the
     // same JSON object (`attention_mode`/`block_mask_backend`) are already resolved by
     // introspecting the compiled graph rather than by asking the user.
-    return spec;
 }
 
-}  // namespace
+FlashvsrDenoiserLoop::FlashvsrDenoiserLoop(ModuleHost& host) : m_host(host) {}
 
-const ModuleSpec& DenoiserLoopModule::get_spec() {
-    static const ModuleSpec spec = build_spec();
-    return spec;
-}
+FlashvsrDenoiserLoop::~FlashvsrDenoiserLoop() = default;
 
-DenoiserLoopModule::DenoiserLoopModule(const IBaseModuleDesc::CONST_PTR& desc,
-                                       const PipelineDesc::CONST_PTR& pipeline_desc,
-                                       PipelineRuntimeContext::PTR runtime_ctx,
-                                       std::shared_ptr<ov::Core> core)
-    : IBaseModule(desc, pipeline_desc, runtime_ctx, std::move(core)) {
-    OPENVINO_ASSERT(desc->model_type.empty() || desc->model_type == "flashvsr",
-                    "DenoiserLoopModule[",
-                    desc->name,
-                    "]: unsupported model_type '",
-                    desc->model_type,
-                    "' (only 'flashvsr')");
-    check_module_spec(*module_desc, get_spec(), /*allow_undeclared_ports=*/false);
-}
-
-DenoiserLoopModule::~DenoiserLoopModule() = default;
-
-bool DenoiserLoopModule::initialize() {
+bool FlashvsrDenoiserLoop::initialize() {
+    const IBaseModuleDesc& module_desc = m_host.desc();
     // `model_path` names the pre-exported IR bundle directory produced by ovmx_model_convert
     // (lq_proj_in.xml, dit.xml, rope_freqs.f32.safetensors, config.json) -- see this file's header.
     // No single "transformer" IR file / scheduler class applies, which is why this override never
@@ -723,17 +700,17 @@ bool DenoiserLoopModule::initialize() {
     // YAML params at all). They describe the bundle, not the deployment, so `FlashvsrDenoiser`
     // reads them off `m_bundle_dir`'s own config.json in acquire_weights() -- the same reasoning
     // behind the absent `num_dit_layers` param, which comes from the compiled graph itself.
-    m_bundle_dir = utils::resolve_model_path(*module_desc, "model_path");
-    m_device = module_desc->device.empty() ? "CPU" : module_desc->device;
+    m_bundle_dir = utils::resolve_model_path(module_desc, "model_path");
+    m_device = module_desc.device.empty() ? "CPU" : module_desc.device;
     m_last_video_height = 0;
     m_last_video_width = 0;
-    if (module_desc->params.find("target_video_height") != module_desc->params.end()) {
+    if (module_desc.params.find("target_video_height") != module_desc.params.end()) {
         m_target_video_height = static_cast<int64_t>(
-            utils::str_to_size_t(get_optional_param("target_video_height"), "target_video_height"));
+            utils::str_to_size_t(m_host.optional_param("target_video_height"), "target_video_height"));
     }
-    if (module_desc->params.find("target_video_width") != module_desc->params.end()) {
+    if (module_desc.params.find("target_video_width") != module_desc.params.end()) {
         m_target_video_width =
-            static_cast<int64_t>(utils::str_to_size_t(get_optional_param("target_video_width"), "target_video_width"));
+            static_cast<int64_t>(utils::str_to_size_t(m_host.optional_param("target_video_width"), "target_video_width"));
     }
     // The compiled-model blob cache is what makes a per-run reload affordable, so resolve it here
     // and reuse the very same properties on every acquire.
@@ -746,11 +723,11 @@ bool DenoiserLoopModule::initialize() {
     // stream count it would otherwise auto-select (see `network::calculate_weights_cache_capacity()`
     // in the intel_gpu plugin, which scales that cache by `num_streams`).
     m_compile_properties = utils::with_cache_dir_property(
-        *module_desc, ov::AnyMap{{ov::hint::performance_mode.name(), ov::hint::PerformanceMode::LATENCY}});
+        module_desc, ov::AnyMap{{ov::hint::performance_mode.name(), ov::hint::PerformanceMode::LATENCY}});
     return true;
 }
 
-bool DenoiserLoopModule::supports_dynamic_weights() const {
+bool FlashvsrDenoiserLoop::supports_dynamic_weights() const {
     // Per-chunk mode (the 'cur_process_idx' input port is wired) deliberately opts OUT: the causal
     // stream state that makes chunk i+1 a continuation of chunk i -- lq_proj_in's conv2 cache and
     // dit's per-layer KV ring buffer -- lives inside the compiled models, so the release the engine
@@ -759,17 +736,17 @@ bool DenoiserLoopModule::supports_dynamic_weights() const {
     // Reporting it through this hook (rather than throwing) matches the engine's documented policy:
     // `enable_dynamic_weights: true` on a module that cannot honour it warns and keeps the eager
     // lifetime, so a YAML that sets the knob across a whole module set stays portable.
-    return !module_desc->has_input("cur_process_idx");
+    return !m_host.desc().has_input("cur_process_idx");
 }
 
-const char* DenoiserLoopModule::dynamic_weights_unsupported_reason() const {
+const char* FlashvsrDenoiserLoop::dynamic_weights_unsupported_reason() const {
     return "this FlashVSR module runs in per-chunk mode ('cur_process_idx' is wired), where the "
            "lq_proj_in conv cache Variable and the dit RemoteTensor-bound KV-cache Parameters must "
            "survive between run() calls; releasing weights per run would reset the stream at every "
            "chunk boundary";
 }
 
-bool DenoiserLoopModule::acquire_weights() {
+bool FlashvsrDenoiserLoop::acquire_weights() {
     if (m_denoiser) {
         return true;  // idempotent: already resident
     }
@@ -779,7 +756,7 @@ bool DenoiserLoopModule::acquire_weights() {
     try {
         m_denoiser = std::make_unique<FlashvsrDenoiser>(m_bundle_dir,
                                                         m_device,
-                                                        m_core,
+                                                        m_host.core(),
                                                         m_compile_properties,
                                                         resume_last ? m_last_video_height : m_target_video_height,
                                                         resume_last ? m_last_video_width : m_target_video_width);
@@ -787,19 +764,19 @@ bool DenoiserLoopModule::acquire_weights() {
         // The engine treats a failed acquire as "the module owns nothing" and will not call
         // release_weights(), so a half-built bundle has to be dropped right here.
         m_denoiser.reset();
-        PIPELINE_ERR("DenoiserLoopModule[%s]: failed to load FlashVSR bundle: %s", module_desc->name.c_str(), e.what());
+        PIPELINE_ERR("DenoiserLoopModule[%s]: failed to load FlashVSR bundle: %s", m_host.name().c_str(), e.what());
         return false;
     }
     return true;
 }
 
-void DenoiserLoopModule::release_weights() {
+void FlashvsrDenoiserLoop::release_weights() {
     // Must not throw. Dropping the unique_ptr destroys both ov::CompiledModel members; no
     // InferRequest outlives run() (FlashvsrDenoiser::run() creates and drops its own).
     m_denoiser.reset();
 }
 
-bool DenoiserLoopModule::outputs_need_detach() const {
+bool FlashvsrDenoiserLoop::outputs_need_detach() const {
     // The single published tensor port is `video_latents`, and in BOTH modes it is a freshly
     // allocated host ov::Tensor: whole-clip mode ends in `concat_time()`, which memcpy's the
     // per-chunk results into a new buffer, and per-chunk mode publishes one chunk's `subtract()`
@@ -812,43 +789,43 @@ bool DenoiserLoopModule::outputs_need_detach() const {
     return false;
 }
 
-void DenoiserLoopModule::run() {
+void FlashvsrDenoiserLoop::run() {
     {
         PROFILE(pm, "prepare_inputs");
-        prepare_inputs();
+        m_host.prepare_inputs();
     }
 
-    PIPELINE_INFO("Running module: %s", module_desc->name.c_str());
+    PIPELINE_INFO("Running module: %s", m_host.name().c_str());
     OPENVINO_ASSERT(
-        exists_input("lq_video"), "DenoiserLoopModule[", module_desc->name, "]: 'lq_video' input not found");
-    OPENVINO_ASSERT(exists_input("video_geometry"),
+        m_host.has_input("lq_video"), "DenoiserLoopModule[", m_host.name(), "]: 'lq_video' input not found");
+    OPENVINO_ASSERT(m_host.has_input("video_geometry"),
                     "DenoiserLoopModule[",
-                    module_desc->name,
+                    m_host.name(),
                     "]: 'video_geometry' input not found -- wire it to the same VideoPreprocessModule that "
                     "feeds 'lq_video' (see samples/config_yaml/flashvsr_v1_1_tiny/config.yaml)");
-    const auto lq_video = this->inputs["lq_video"].data.as<ov::Tensor>();
-    const auto geometry = flashvsr::parse_video_geometry(this->inputs["video_geometry"].data.as<std::vector<int64_t>>(),
-                                                         module_desc->name);
-    const uint32_t seed = exists_input("seed") ? static_cast<uint32_t>(this->inputs["seed"].data.as<int>()) : 0u;
+    const auto lq_video = m_host.input("lq_video").as<ov::Tensor>();
+    const auto geometry =
+        flashvsr::parse_video_geometry(m_host.input("video_geometry").as<std::vector<int64_t>>(), m_host.name());
+    const uint32_t seed = m_host.has_input("seed") ? static_cast<uint32_t>(m_host.input("seed").as<int>()) : 0u;
 
     // Per-chunk mode is selected structurally, by the presence of the 'cur_process_idx' input port
     // -- not by a param -- so a config that does not declare it keeps the whole-clip behaviour
     // bit-for-bit. An empty value on a declared port means 0: a LoopModule seeds its loop_carried
     // destinations with an explicit empty ov::Any before the first iteration.
-    if (exists_input("cur_process_idx")) {
-        const ov::Any& idx_any = this->inputs["cur_process_idx"].data;
+    if (m_host.has_input("cur_process_idx")) {
+        const ov::Any& idx_any = m_host.input("cur_process_idx");
         const int64_t cur_process_idx = idx_any.empty() ? 0 : static_cast<int64_t>(idx_any.as<int>());
         const int64_t total = FlashvsrDenoiser::process_total_num(lq_video);
         OPENVINO_ASSERT(cur_process_idx >= 0 && cur_process_idx < total,
                         "DenoiserLoopModule[",
-                        module_desc->name,
+                        m_host.name(),
                         "]: 'cur_process_idx' must be in [0, ",
                         total,
                         "), got ",
                         cur_process_idx);
 
         const bool has_more_chunks = (cur_process_idx + 1 < total);
-        this->outputs["video_latents"].data = denoiser_chunk(lq_video, geometry, seed, cur_process_idx);
+        m_host.output("video_latents") = denoiser_chunk(lq_video, geometry, seed, cur_process_idx);
         set_optional_int_output("latent_frame_offset", models::flashvsr_chunk_latent_offset(cur_process_idx));
         set_optional_int_output("next_process_idx", cur_process_idx + 1);
         set_optional_int_output("has_more_chunks", has_more_chunks ? 1 : 0);
@@ -871,7 +848,7 @@ void DenoiserLoopModule::run() {
         return;
     }
 
-    this->outputs["video_latents"].data = denoiser_loop(lq_video, geometry, seed);
+    m_host.output("video_latents") = denoiser_loop(lq_video, geometry, seed);
     // Whole-clip mode finishes every chunk in this one run(), so the loop-driving outputs describe
     // a complete, non-continuable result.
     set_optional_int_output("latent_frame_offset", 0);
@@ -879,12 +856,12 @@ void DenoiserLoopModule::run() {
     set_optional_int_output("has_more_chunks", 0);
 }
 
-ov::Tensor DenoiserLoopModule::denoiser_loop(const ov::Tensor& lq_video,
-                                                      const models::FlashvsrResizeGeometry& geometry,
-                                                      uint32_t seed) {
+ov::Tensor FlashvsrDenoiserLoop::denoiser_loop(const ov::Tensor& lq_video,
+                                               const models::FlashvsrResizeGeometry& geometry,
+                                               uint32_t seed) {
     OPENVINO_ASSERT(m_denoiser,
                     "DenoiserLoopModule[",
-                    module_desc->name,
+                    m_host.name(),
                     "]: FlashVSR weights are not loaded (acquire_weights() did not run or "
                     "release_weights() already dropped them)");
     PROFILE(pm, "DenoiserLoopModule::denoiser_loop infer");
@@ -893,13 +870,13 @@ ov::Tensor DenoiserLoopModule::denoiser_loop(const ov::Tensor& lq_video,
     return latents;
 }
 
-ov::Tensor DenoiserLoopModule::denoiser_chunk(const ov::Tensor& lq_video,
-                                                       const models::FlashvsrResizeGeometry& geometry,
-                                                       uint32_t seed,
-                                                       int64_t cur_process_idx) {
+ov::Tensor FlashvsrDenoiserLoop::denoiser_chunk(const ov::Tensor& lq_video,
+                                                const models::FlashvsrResizeGeometry& geometry,
+                                                uint32_t seed,
+                                                int64_t cur_process_idx) {
     OPENVINO_ASSERT(m_denoiser,
                     "DenoiserLoopModule[",
-                    module_desc->name,
+                    m_host.name(),
                     "]: FlashVSR weights are not loaded (acquire_weights() did not run or "
                     "release_weights() already dropped them)");
     PROFILE(pm, "DenoiserLoopModule::denoiser_chunk infer");
@@ -908,7 +885,7 @@ ov::Tensor DenoiserLoopModule::denoiser_chunk(const ov::Tensor& lq_video,
     return latents;
 }
 
-void DenoiserLoopModule::remember_video_resolution() {
+void FlashvsrDenoiserLoop::remember_video_resolution() {
     // The next acquire_weights() compiles `lq_proj_in` for the resolution the last run used instead of the
     // YAML initial one, so a per-run reload (enable_dynamic_weights) does not compile a model that run()
     // would immediately replace. A fully dynamic model reports (0, 0), which resumes at the YAML value.
@@ -918,10 +895,9 @@ void DenoiserLoopModule::remember_video_resolution() {
     std::tie(m_last_video_height, m_last_video_width) = m_denoiser->compiled_video_resolution();
 }
 
-void DenoiserLoopModule::set_optional_int_output(const std::string& port_name, int64_t value) {
-    auto it = this->outputs.find(port_name);
-    if (it != this->outputs.end()) {
-        it->second.data = static_cast<int>(value);
+void FlashvsrDenoiserLoop::set_optional_int_output(const std::string& port_name, int64_t value) {
+    if (m_host.has_output(port_name)) {
+        m_host.output(port_name) = static_cast<int>(value);
     }
 }
 
