@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# Copyright (C) 2018-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+"""Checks the purity rules of the GenAI extension design (G1, G2, G3).
+
+  check_purity.py --genai-tree [--base master]
+      G1/G3: every change outside src/extension/ and src/cpp/src/extension_host/ must be on the whitelist and
+      must only add lines to existing files; nothing outside extension_host/ may include it.
+  check_purity.py --symbols LIB --baseline FILE
+      G2: exports of LIB minus the baseline must be GenericPipeline / add_extension members, or weak
+      ov::Any::Impl<...> template artifacts. `FILE` is `nm -D --defined-only -C <master lib>` with the address and
+      type columns removed, sorted. Use --write-baseline to create it.
+"""
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+
+OWN_PREFIXES = ("src/extension/", "src/cpp/src/extension_host/")
+
+# Existing files that may receive additions (design §4.6).
+MODIFIED_WHITELIST = {
+    "src/cpp/include/openvino/genai/extensions.hpp",
+    "src/python/py_openvino_genai.cpp",
+    "src/python/openvino_genai/__init__.py",
+    "src/python/openvino_genai/py_openvino_genai.pyi",
+    "src/CMakeLists.txt",
+    # genai-cli: `--extension` and the call of the extension converter (design section 5.4).
+    "src/python/openvino_genai/_cli/args.py",
+    "src/python/openvino_genai/_cli/main.py",
+}
+# New public / binding files outside the own directories.
+ADDED_WHITELIST = {
+    "src/python/openvino_genai/_cli/extension_export.py",
+    "src/cpp/include/openvino/genai/generic_pipeline.hpp",
+    "src/cpp/include/openvino/genai/extension/extension_spi.hpp",
+    "src/python/py_generic_pipeline.cpp",
+}
+
+ALLOWED_NEW_EXPORT = re.compile(
+    r"GenericPipeline|ov::genai::add_extension|ov::genai::export_model_with_extensions|ov::Any::Impl<|guard variable for ov::Any::Impl<|typeinfo (name )?for ov::Any::Impl<|typeinfo (name )?for std::(vector|_Vector_base|monostate)"
+)
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", str(REPO), *args], check=True, capture_output=True, text=True).stdout
+
+
+def check_tree(base):
+    errors = []
+    status = git("diff", "--name-status", "--no-renames", base).splitlines()
+    status += ["A\t" + p for p in git("ls-files", "--others", "--exclude-standard").splitlines()]
+    numstat = {}
+    for line in git("diff", "--numstat", "--no-renames", base).splitlines():
+        added, deleted, path = line.split("\t")
+        numstat[path] = (added, deleted)
+    for line in status:
+        code, path = line.split("\t", 1)
+        if path.startswith(OWN_PREFIXES):
+            continue
+        if code == "A":
+            if path not in ADDED_WHITELIST and path not in MODIFIED_WHITELIST:
+                errors.append(f"G1: new file outside allowed places: {path}")
+        elif code == "M":
+            if path not in MODIFIED_WHITELIST:
+                errors.append(f"G1: existing file modified but not whitelisted: {path}")
+            elif numstat.get(path, ("0", "0"))[1] not in ("0",):
+                errors.append(f"G1: whitelisted file has deleted/changed lines (must be add only): {path}")
+        else:
+            errors.append(f"G1: unexpected change {code} {path}")
+
+    for path in (REPO / "src").rglob("*"):
+        if path.suffix not in (".cpp", ".hpp", ".h", ".c") or not path.is_file():
+            continue
+        rel = path.relative_to(REPO).as_posix()
+        if rel.startswith(OWN_PREFIXES) or "/build" in rel:
+            continue
+        if "extension_host/" in path.read_text(errors="ignore"):
+            errors.append(f"G3: {rel} includes extension_host")
+
+    for path in (REPO / "src/cpp/src/extension_host").glob("*.[ch]pp"):
+        for i, text in enumerate(path.read_text().splitlines(), 1):
+            m = re.match(r'#\s*include\s+"([^"]+)"', text)
+            if m and not re.match(
+                r"(extension_host/|openvino/|utils\.hpp$)", m.group(1)
+            ):
+                errors.append(f"G3: {path.name}:{i} includes disallowed header {m.group(1)}")
+    return errors
+
+
+def exports(lib):
+    out = subprocess.run(["nm", "-D", "--defined-only", "-C", lib], check=True, capture_output=True, text=True).stdout
+    lines = set()
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            lines.add(parts[2])
+    return lines
+
+
+def check_symbols(lib, baseline):
+    base = set(Path(baseline).read_text().splitlines())
+    base_stripped = {b.strip() for b in base}
+    new = {n for n in exports(lib) if n.strip() not in base_stripped}
+    errors = [f"G2: unexpected new export: {n}" for n in sorted(new) if not ALLOWED_NEW_EXPORT.search(n)]
+    if not any("add_extension" in n for n in new):
+        errors.append("G2: add_extension is not exported")
+    if not any("GenericPipeline" in n for n in new):
+        errors.append("G2: GenericPipeline is not exported")
+    needed = subprocess.run(["readelf", "-d", lib], capture_output=True, text=True).stdout
+    if re.search(r"NEEDED.*extension", needed):
+        errors.append("G2: host library links an extension library")
+    return errors
+
+
+ALLOWED_NEEDED = re.compile(
+    r"^(libopenvino\.so.*|libtbb.*\.so.*|libstdc\+\+\.so.*|libgcc_s\.so.*|libc\.so.*|libm\.so.*|"
+    r"ld-linux.*|libpthread.*|libdl.*|librt.*)$"
+)
+
+
+def check_extension_binary(lib):
+    """G4/G5: the extension exports one symbol and links only OpenVINO, TBB and system libraries."""
+    errors = []
+    syms = [s for s in exports(lib)]
+    if syms != ["ov_genai_query_extension"]:
+        errors.append(f"G5: exported symbols must be exactly ov_genai_query_extension, got {sorted(syms)[:5]}")
+    needed = subprocess.run(["readelf", "-d", lib], capture_output=True, text=True).stdout
+    for m in re.finditer(r"NEEDED.*\[(.+?)\]", needed):
+        if not ALLOWED_NEEDED.match(m.group(1)):
+            errors.append(f"G4: unexpected NEEDED library {m.group(1)}")
+    return errors
+
+
+def check_extension_sources():
+    """G6/G8/G10: source level rules inside src/extension/src."""
+    errors = []
+    root = REPO / "src/extension/src"
+    for path in root.rglob("*"):
+        if path.suffix not in (".cpp", ".hpp", ".h") or not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(errors="ignore")
+        if re.search(r"\bcore(\(\))?\s*(\.|->)\s*set_property\s*\(|\bm_core->set_property|\bget_core\(\)->set_property", text):
+            errors.append(f"G10: set_property on a shared ov::Core in {rel}")
+        if re.search(r'^\s*#\s*include\s+"openvino/genai/(?!extension/|generic_pipeline\.hpp|streamer_base\.hpp)', text, re.M):
+            errors.append(f"G4: {rel} includes a genai header that implies linking the host")
+        owner = re.match(r"families/([^/]+)/", rel)
+        for m in re.finditer(r'#\s*include\s+"families/([^/"]+)/', text):
+            if not owner or m.group(1) != owner.group(1):
+                errors.append(f"G8: {rel} includes family '{m.group(1)}' from outside it")
+        if owner is None and re.search(r'#\s*include\s+"families/(?!family_registry\.hpp)', text):
+            errors.append(f"G8: engine / entry file {rel} includes a family")
+        if rel.startswith(("engine/", "modules/")) and re.search(r'#\s*include\s+"capabilities/', text):
+            errors.append(f"G15: {rel} is below the capability layer but includes it")
+    return errors
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--genai-tree", action="store_true")
+    ap.add_argument("--base", default="master")
+    ap.add_argument("--symbols")
+    ap.add_argument("--baseline")
+    ap.add_argument("--write-baseline", action="store_true")
+    ap.add_argument("--extension", help="path to libopenvino_genai_extension.so (G4/G5)")
+    ap.add_argument("--extension-sources", action="store_true", help="G4/G6/G8/G10 source scan")
+    args = ap.parse_args()
+
+    errors = []
+    if args.genai_tree:
+        errors += check_tree(args.base)
+    if args.symbols:
+        if args.write_baseline:
+            Path(args.baseline).write_text("\n".join(sorted(exports(args.symbols))) + "\n")
+        else:
+            errors += check_symbols(args.symbols, args.baseline)
+    if args.extension:
+        errors += check_extension_binary(args.extension)
+    if args.extension_sources:
+        errors += check_extension_sources()
+    for e in errors:
+        print(e)
+    print("check_purity: " + ("FAILED" if errors else "OK"))
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

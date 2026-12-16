@@ -1,0 +1,438 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <vector>
+#include <unistd.h>
+
+#include "openvino/genai/extensions.hpp"
+#include "openvino/genai/generic_pipeline.hpp"
+#include "openvino/runtime/tensor.hpp"
+
+namespace {
+
+std::string mock_path(const std::string& name) {
+    return std::string(MOCK_EXT_DIR) + "/" + name + MOCK_EXT_SUFFIX;
+}
+
+// Creates a model directory containing the given marker file.
+std::filesystem::path make_model_dir(const std::string& name, const std::string& marker) {
+    static const auto root = std::filesystem::temp_directory_path() /
+                             ("genai_ext_host_tests_" + std::to_string(::getpid()));
+    auto dir = root / name;
+    std::filesystem::create_directories(dir);
+    if (!marker.empty()) {
+        std::ofstream(dir / marker) << "x";
+    }
+    return dir;
+}
+
+template <typename F>
+std::string error_of(F&& f) {
+    try {
+        f();
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return {};
+}
+
+class HostExtensionTest : public ::testing::Test {
+protected:
+    static void SetUpTestSuite() {
+        ov::genai::add_extension(mock_path("mock_ok"));
+    }
+};
+
+}  // namespace
+
+TEST_F(HostExtensionTest, AddExtensionIsIdempotent) {
+    EXPECT_NO_THROW(ov::genai::add_extension(mock_path("mock_ok")));
+    EXPECT_NO_THROW(ov::genai::add_extension(mock_path("mock_ok")));
+}
+
+TEST_F(HostExtensionTest, LibraryWithoutEntryIsRejected) {
+    auto msg = error_of([] {
+        ov::genai::add_extension(mock_path("mock_no_entry"));
+    });
+    EXPECT_NE(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, MissingFileIsRejected) {
+    auto msg = error_of([] {
+        ov::genai::add_extension(std::filesystem::path("/nonexistent/libnothing.so"));
+    });
+    EXPECT_NE(msg.find("Cannot load extension library"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, SpiMismatchRollsBack) {
+    auto msg = error_of([] {
+        ov::genai::add_extension(mock_path("mock_bad_spi"));
+    });
+    EXPECT_NE(msg.find("SPI version mismatch"), std::string::npos) << msg;
+    auto dir = make_model_dir("bad_spi", "echo.marker");
+    auto msg2 = error_of([&] {
+        ov::genai::GenericPipeline("ext_bad_spi", dir, "CPU");
+    });
+    EXPECT_NE(msg2.find("no registered extension declares task 'ext_bad_spi'"), std::string::npos) << msg2;
+    // retry still fails the same way: nothing was recorded
+    EXPECT_FALSE(error_of([] {
+        ov::genai::add_extension(mock_path("mock_bad_spi"));
+    }).empty());
+}
+
+TEST_F(HostExtensionTest, ToolchainMismatchIsRejected) {
+    auto msg = error_of([] {
+        ov::genai::add_extension(mock_path("mock_bad_abi"));
+    });
+    EXPECT_NE(msg.find("toolchain ABI mismatch"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, DuplicateTaskIsRejected) {
+    auto msg = error_of([] {
+        ov::genai::add_extension(mock_path("mock_dup_task"));
+    });
+    EXPECT_NE(msg.find("already declared"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, DualChannelLibraryLoadsBothEntries) {
+    EXPECT_NO_THROW(ov::genai::add_extension(mock_path("mock_dual")));
+    auto dir = make_model_dir("dual", "dual.marker");
+    ov::genai::GenericPipeline pipe(dir, "CPU");
+    EXPECT_EQ(pipe.task_type(), "ext_dual");
+}
+
+TEST_F(HostExtensionTest, OpenVinoOnlyLibraryIsForwardedToCore) {
+    EXPECT_NO_THROW(ov::genai::add_extension(mock_path("mock_ov_only")));
+}
+
+TEST_F(HostExtensionTest, FailedOpenVinoChannelRollsBackGenAiChannel) {
+    auto msg = error_of([] {
+        ov::genai::add_extension(mock_path("mock_ov_fail"));
+    });
+    EXPECT_FALSE(msg.empty());
+    auto dir = make_model_dir("ov_fail", "echo.marker");
+    auto msg2 = error_of([&] {
+        ov::genai::GenericPipeline("ext_ov_fail", dir, "CPU");
+    });
+    EXPECT_NE(msg2.find("no registered extension declares task 'ext_ov_fail'"), std::string::npos) << msg2;
+}
+
+TEST_F(HostExtensionTest, ProbeRoutesByContent) {
+    ov::genai::add_extension(mock_path("mock_ok2"));
+    auto dir1 = make_model_dir("route1", "echo.marker");
+    auto dir2 = make_model_dir("route2", "echo2.marker");
+    EXPECT_EQ(ov::genai::GenericPipeline(dir1, "CPU").task_type(), "ext_echo");
+    EXPECT_EQ(ov::genai::GenericPipeline(dir2, "CPU").task_type(), "ext_echo2");
+    EXPECT_EQ(ov::genai::GenericPipeline("ext_echo", dir1, "CPU").task_type(), "ext_echo");
+}
+
+TEST_F(HostExtensionTest, NoProviderClaimsDirectory) {
+    auto dir = make_model_dir("unclaimed", "");
+    auto msg = error_of([&] {
+        ov::genai::GenericPipeline(dir, "CPU");
+    });
+    EXPECT_NE(msg.find("no registered extension handles"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("add_extension"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, ExplicitTaskMustMatchContent) {
+    auto dir = make_model_dir("wrong_task", "echo2.marker");
+    auto msg = error_of([&] {
+        ov::genai::GenericPipeline("ext_echo", dir, "CPU");
+    });
+    EXPECT_NE(msg.find("no registered extension handles"), std::string::npos) << msg;
+    auto msg2 = error_of([&] {
+        ov::genai::GenericPipeline("no_such_task", dir, "CPU");
+    });
+    EXPECT_NE(msg2.find("no registered extension declares task 'no_such_task'"), std::string::npos) << msg2;
+}
+
+TEST_F(HostExtensionTest, DeviceAndPropertiesReachTheRunner) {
+    auto dir = make_model_dir("props", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir, "GPU", {{"cache_dir", "./c"}, {"depth", 3}});
+    auto out = pipe.generate(ov::AnyMap{});
+    EXPECT_EQ(out.at("device").as<std::string>(), "GPU@props");
+    auto keys = out.at("prop_keys").as<std::vector<std::string>>();
+    EXPECT_EQ(keys, (std::vector<std::string>{"cache_dir", "depth"}));
+}
+
+TEST_F(HostExtensionTest, VariadicConstructorsCompile) {
+    auto dir = make_model_dir("variadic", "echo.marker");
+    ov::genai::GenericPipeline a(dir, "CPU", std::pair<std::string, ov::Any>{"cache_dir", "x"});
+    ov::genai::GenericPipeline b("ext_echo", dir, "CPU", std::pair<std::string, ov::Any>{"cache_dir", "x"});
+    auto out = a.generate(std::pair<std::string, ov::Any>{"k", int64_t{1}});
+    EXPECT_EQ(out.at("k").as<int64_t>(), 1);
+}
+
+TEST_F(HostExtensionTest, ExtensionsPropertyIsStripped) {
+    auto dir = make_model_dir("strip", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir,
+                                    "CPU",
+                                    {ov::genai::extensions(std::vector<std::filesystem::path>{"/does/not/matter.so"}),
+                                     {"keep", 1}});
+    auto keys = pipe.generate(ov::AnyMap{}).at("prop_keys").as<std::vector<std::string>>();
+    EXPECT_EQ(keys, (std::vector<std::string>{"keep"}));
+}
+
+TEST_F(HostExtensionTest, NonCanonicalPropertyIsRejectedWithPath) {
+    struct Custom {};
+    auto dir = make_model_dir("badprop", "echo.marker");
+    auto msg = error_of([&] {
+        ov::genai::GenericPipeline(dir, "CPU", {{"custom", Custom{}}});
+    });
+    EXPECT_NE(msg.find("properties.custom"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, InputsAreNormalizedToCanonicalTypes) {
+    auto dir = make_model_dir("normalize", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir, "CPU");
+    ov::AnyMap in{{"i32", int32_t{7}},
+                  {"i16", int16_t{-3}},
+                  {"u8", uint8_t{200}},
+                  {"f32", 1.5f},
+                  {"b", true},
+                  {"s", std::string("txt")},
+                  {"cstr", "literal"},
+                  {"vi", std::vector<int>{1, 2}},
+                  {"vf", std::vector<float>{0.5f}},
+                  {"vs", std::vector<std::string>{"a"}},
+                  {"m", ov::AnyMap{{"inner", int32_t{1}}}},
+                  {"vm", std::vector<ov::AnyMap>{{{"k", float{2}}}}}};
+    auto out = pipe.generate(in);
+    EXPECT_EQ(out.at("type_of_i32").as<std::string>(), "int64");
+    EXPECT_EQ(out.at("type_of_i16").as<std::string>(), "int64");
+    EXPECT_EQ(out.at("type_of_u8").as<std::string>(), "uint64");
+    EXPECT_EQ(out.at("type_of_f32").as<std::string>(), "double");
+    EXPECT_EQ(out.at("type_of_b").as<std::string>(), "bool");
+    EXPECT_EQ(out.at("type_of_cstr").as<std::string>(), "string");
+    EXPECT_EQ(out.at("type_of_vi").as<std::string>(), "vec_int64");
+    EXPECT_EQ(out.at("type_of_vf").as<std::string>(), "vec_double");
+    EXPECT_EQ(out.at("type_of_vs").as<std::string>(), "vec_string");
+    EXPECT_EQ(out.at("type_of_m").as<std::string>(), "map");
+    EXPECT_EQ(out.at("type_of_vm").as<std::string>(), "vec_map");
+    EXPECT_EQ(out.at("i32").as<int64_t>(), 7);
+    EXPECT_EQ(out.at("u8").as<uint64_t>(), 200u);
+    EXPECT_DOUBLE_EQ(out.at("f32").as<double>(), 1.5);
+    EXPECT_EQ(out.at("cstr").as<std::string>(), "literal");
+    const auto& inner = out.at("m").as<ov::AnyMap>();
+    EXPECT_EQ(inner.at("inner").as<int64_t>(), 1);
+}
+
+TEST_F(HostExtensionTest, NonCanonicalInputIsRejectedWithKeyPath) {
+    struct Custom {};
+    auto dir = make_model_dir("badinput", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir, "CPU");
+    auto msg = error_of([&] {
+        pipe.generate(ov::AnyMap{{"x", Custom{}}});
+    });
+    EXPECT_NE(msg.find("inputs.x"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("canonical"), std::string::npos) << msg;
+
+    auto msg2 = error_of([&] {
+        pipe.generate(ov::AnyMap{{"m", ov::AnyMap{{"deep", ov::AnyMap{{"bad", Custom{}}}}}}});
+    });
+    EXPECT_NE(msg2.find("inputs.m.deep.bad"), std::string::npos) << msg2;
+
+    auto msg3 = error_of([&] {
+        pipe.generate(ov::AnyMap{{"vm", std::vector<ov::AnyMap>{{}, {{"bad", Custom{}}}}}});
+    });
+    EXPECT_NE(msg3.find("inputs.vm[1].bad"), std::string::npos) << msg3;
+}
+
+TEST_F(HostExtensionTest, OutputTensorOutlivesPipeline) {
+    auto dir = make_model_dir("outlive", "echo.marker");
+    ov::Tensor tensor;
+    {
+        ov::genai::GenericPipeline pipe(dir, "CPU");
+        auto out = pipe.generate(ov::AnyMap{{"make_tensor", int64_t{16}}});
+        tensor = out.at("tensor").as<ov::Tensor>();
+    }
+    ASSERT_EQ(tensor.get_size(), 16u);
+    for (size_t i = 0; i < 16; ++i) {
+        EXPECT_FLOAT_EQ(tensor.data<float>()[i], static_cast<float>(i));
+    }
+}
+
+TEST_F(HostExtensionTest, EmptyOutputTensorIsDropped) {
+    auto dir = make_model_dir("emptyout", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir, "CPU");
+    auto out = pipe.generate(ov::AnyMap{{"empty_tensor", true}});
+    EXPECT_EQ(out.count("empty"), 0u);
+    auto out2 = pipe.generate(ov::AnyMap{{"empty_any", true}});
+    EXPECT_EQ(out2.count("emptyany"), 0u);
+}
+
+TEST_F(HostExtensionTest, NonCanonicalOutputIsRejected) {
+    auto dir = make_model_dir("badoutput", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir, "CPU");
+    auto msg = error_of([&] {
+        pipe.generate(ov::AnyMap{{"bad_output", true}});
+    });
+    EXPECT_NE(msg.find("outputs.bad"), std::string::npos) << msg;
+    auto msg2 = error_of([&] {
+        pipe.generate(ov::AnyMap{{"callback_output", true}});
+    });
+    EXPECT_NE(msg2.find("outputs.cb"), std::string::npos) << msg2;
+}
+
+TEST_F(HostExtensionTest, ExtensionExceptionIsTranslated) {
+    auto dir = make_model_dir("throws", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir, "CPU");
+    auto msg = error_of([&] {
+        pipe.generate(ov::AnyMap{{"throw", std::string("boom 42")}});
+    });
+    EXPECT_NE(msg.find("boom 42"), std::string::npos) << msg;
+    EXPECT_THROW(pipe.generate(ov::AnyMap{{"throw", std::string("x")}}), ov::Exception);
+    // pipeline is still usable afterwards
+    EXPECT_NO_THROW(pipe.generate(ov::AnyMap{{"k", int64_t{1}}}));
+}
+
+TEST_F(HostExtensionTest, CreateRunnerFailureIsTranslated) {
+    auto dir = make_model_dir("createfail", "echo.marker");
+    auto msg = error_of([&] {
+        ov::genai::GenericPipeline(dir, "CPU", {{"fail_create", true}});
+    });
+    EXPECT_NE(msg.find("create_runner failure requested"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, StreamingCallbackReceivesChunksAndEnd) {
+    auto dir = make_model_dir("stream", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir, "CPU");
+    int chunks = 0;
+    bool ended = false;
+    std::vector<uint8_t> first_values;
+    ov::genai::GenericStreamerCallback cb = [&](const ov::AnyMap& chunk) {
+        if (chunk.count("video")) {
+            auto t = chunk.at("video").as<ov::Tensor>();
+            first_values.push_back(t.data<uint8_t>()[0]);
+            ++chunks;
+        }
+        if (chunk.count("end")) {
+            ended = chunk.at("end").as<bool>();
+        }
+        return ov::genai::StreamingStatus::RUNNING;
+    };
+    auto out = pipe.generate(ov::AnyMap{{"stream", int64_t{3}}, {"video_streamer", cb}});
+    EXPECT_EQ(chunks, 3);
+    EXPECT_TRUE(ended);
+    EXPECT_EQ(first_values, (std::vector<uint8_t>{0, 1, 2}));
+    EXPECT_EQ(out.at("chunks_sent").as<int64_t>(), 3);
+}
+
+TEST_F(HostExtensionTest, StreamingCallbackCanStopAndCancel) {
+    auto dir = make_model_dir("stop", "echo.marker");
+    ov::genai::GenericPipeline pipe(dir, "CPU");
+    for (auto status : {ov::genai::StreamingStatus::STOP, ov::genai::StreamingStatus::CANCEL}) {
+        int chunks = 0;
+        bool ended = false;
+        ov::genai::GenericStreamerCallback cb = [&](const ov::AnyMap& chunk) {
+            if (chunk.count("end")) {
+                ended = true;
+            }
+            if (chunk.count("video") && ++chunks == 2) {
+                return status;
+            }
+            return ov::genai::StreamingStatus::RUNNING;
+        };
+        auto out = pipe.generate(ov::AnyMap{{"stream", int64_t{10}}, {"video_streamer", cb}});
+        EXPECT_EQ(chunks, 2);
+        EXPECT_FALSE(ended);
+        EXPECT_EQ(out.at("chunks_sent").as<int64_t>(), 2);
+        EXPECT_EQ(out.at("status").as<int64_t>(), static_cast<int64_t>(status));
+    }
+}
+
+TEST_F(HostExtensionTest, ConcurrentLoadAndConstruct) {
+    auto dir = make_model_dir("threads", "echo.marker");
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&, i] {
+            try {
+                ov::genai::add_extension(mock_path("mock_ok"));
+                for (int j = 0; j < 5; ++j) {
+                    ov::genai::GenericPipeline pipe(dir, "CPU");
+                    auto out = pipe.generate(ov::AnyMap{{"make_tensor", int64_t{4}}});
+                    if (out.at("tensor").as<ov::Tensor>().get_size() != 4) {
+                        ++failures;
+                    }
+                }
+            } catch (...) {
+                ++failures;
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    EXPECT_EQ(failures.load(), 0);
+}
+
+TEST_F(HostExtensionTest, ExtensionObjectOverloadsDelegateToCore) {
+    EXPECT_NO_THROW(ov::genai::add_extension(std::vector<std::shared_ptr<ov::Extension>>{}));
+}
+
+TEST_F(HostExtensionTest, ExportIsNulloptForModelTypesNoExtensionDeclares) {
+    // Neither mock_ok (no ModelExporter capability, an optional SPI 1.1 capability) nor any other loaded extension
+    // declares "llama": the caller converts the model itself.
+    EXPECT_FALSE(ov::genai::export_model_with_extensions("llama", "/model", "/out").has_value());
+}
+
+TEST_F(HostExtensionTest, DryRunDescribesTheConversionWithoutWritingAnything) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_dry_run_" + std::to_string(::getpid()));
+    const auto report = ov::genai::export_model_with_extensions(
+        "mock_model", "/model", out, ov::AnyMap{{"weight_format", std::string("int8")}}, /*dry_run=*/true);
+    ASSERT_TRUE(report.has_value());
+    EXPECT_FALSE(std::filesystem::exists(out));
+    const auto submodels = report->at("submodels").as<std::vector<ov::AnyMap>>();
+    ASSERT_EQ(submodels.size(), 2u);
+    EXPECT_EQ(submodels[0].at("name").as<std::string>(), "dit");
+    EXPECT_EQ(submodels[0].at("compression").as<ov::AnyMap>().at("mode").as<std::string>(), "int8_asym");
+    EXPECT_EQ(submodels[1].count("compression"), 0u);
+}
+
+TEST_F(HostExtensionTest, ExportRunsInProcessAndReportsTheOpenVinoExtensions) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_export_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(out);
+    const auto report = ov::genai::export_model_with_extensions("mock_model", "/model", out);
+    ASSERT_TRUE(report.has_value());
+    EXPECT_TRUE(std::filesystem::exists(out / "dit.xml"));
+    EXPECT_TRUE(std::filesystem::exists(out / "small.xml"));
+    // The libraries loaded with an OpenVINO entry point (mock_exporter exports create_extensions), added by the host.
+    const auto ov_extensions = report->at("ov_extensions").as<std::vector<std::string>>();
+    EXPECT_TRUE(std::any_of(ov_extensions.begin(), ov_extensions.end(), [](const std::string& path) {
+        return path.find("mock_exporter") != std::string::npos;
+    }));
+    // Other model types are still not declared.
+    EXPECT_FALSE(ov::genai::export_model_with_extensions("llama", "/model", out).has_value());
+    std::filesystem::remove_all(out);
+}
+
+TEST_F(HostExtensionTest, ExtensionRejectingAnOptionFailsWithoutFallback) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    const auto msg = error_of([] {
+        ov::genai::export_model_with_extensions("mock_model", "/model", "/out", ov::AnyMap{{"unsupported", true}});
+    });
+    EXPECT_NE(msg.find("--unsupported is not supported"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("mock_exporter"), std::string::npos) << msg;  // names the extension
+}
+
+TEST_F(HostExtensionTest, FailedConversionPropagatesTheExtensionError) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_export_fail_" + std::to_string(::getpid()));
+    const auto msg = error_of([&] {
+        ov::genai::export_model_with_extensions("mock_model", "/model", out, ov::AnyMap{{"fail_after_write", true}});
+    });
+    EXPECT_NE(msg.find("conversion failed"), std::string::npos) << msg;
+    std::filesystem::remove_all(out);
+}

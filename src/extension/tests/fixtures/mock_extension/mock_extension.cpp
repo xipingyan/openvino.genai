@@ -1,0 +1,291 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Minimal GenAI extension used by the host tests. Behavior is selected at compile time:
+//   MOCK_TASK              task name served (default "ext_echo")
+//   MOCK_MARKER            file that must exist in models_path for probe() to claim it (default "echo.marker")
+//   MOCK_PROBE_ALL         probe() claims every directory (routing conflict tests)
+//   MOCK_BAD_SPI           reports SPI major + 1
+//   MOCK_BAD_ABI           reports wrong toolchain flags
+//   MOCK_NO_GENAI_ENTRY    does not export ov_genai_query_extension
+//   MOCK_OV_CREATE_EXTENSIONS  also exports the OpenVINO `create_extensions` entry (empty list)
+//   MOCK_OV_FAIL           also exports `ov_create_runtime_extensions` that fails the OpenVINO handshake
+//   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "openvino/core/extension.hpp"
+#include "openvino/genai/extension/extension_spi.hpp"
+#include "openvino/genai/generic_pipeline.hpp"  // header only use: GenericStreamerCallback type
+#include "openvino/runtime/tensor.hpp"
+
+#ifndef MOCK_TASK
+#    define MOCK_TASK "ext_echo"
+#endif
+#ifndef MOCK_MARKER
+#    define MOCK_MARKER "echo.marker"
+#endif
+
+namespace {
+
+using namespace ov::genai::spi;
+
+struct NotCanonical {
+    int value = 1;
+};
+
+// Output tensors own their memory through a custom allocator implemented inside this library.
+class CountingAllocator {
+public:
+    void* allocate(size_t bytes, size_t) const {
+        return ::operator new(bytes);
+    }
+    void deallocate(void* ptr, size_t, size_t) const noexcept {
+        ::operator delete(ptr);
+    }
+    bool is_equal(const CountingAllocator&) const noexcept {
+        return true;
+    }
+};
+
+class EchoRunner final : public IGenericRunner {
+public:
+    EchoRunner(std::string device, const ov::AnyMap& props) : m_device(std::move(device)), m_props(props) {}
+
+    ov::AnyMap generate(const ov::AnyMap& in) override {
+        ov::AnyMap out;
+        out["device"] = m_device;
+        std::vector<std::string> keys;
+        for (const auto& kv : m_props) {
+            keys.push_back(kv.first);
+        }
+        out["prop_keys"] = keys;
+
+        for (const auto& [key, value] : in) {
+            if (key == "throw") {
+                throw std::runtime_error(value.as<std::string>());
+            }
+            if (key == "make_tensor") {
+                const auto n = static_cast<size_t>(value.as<int64_t>());
+                ov::Tensor t(ov::element::f32, ov::Shape{n}, ov::Allocator(CountingAllocator{}));
+                for (size_t i = 0; i < n; ++i) {
+                    t.data<float>()[i] = static_cast<float>(i);
+                }
+                out["tensor"] = t;
+            } else if (key == "empty_tensor") {
+                out["empty"] = ov::Tensor();
+            } else if (key == "empty_any") {
+                out["emptyany"] = ov::Any();
+            } else if (key == "bad_output") {
+                out["bad"] = NotCanonical{};
+            } else if (key == "callback_output") {
+                out["cb"] = std::function<void()>([] {});
+            } else if (key == "stream") {
+                stream(in, static_cast<int64_t>(value.as<int64_t>()), out);
+            } else if (key == "video_streamer") {
+                continue;  // callbacks are never echoed back
+            } else {
+                out["type_of_" + key] = type_name(value);
+                out[key] = value;
+            }
+        }
+        return out;
+    }
+
+private:
+    using Callback = ov::genai::GenericStreamerCallback;
+
+    static std::string type_name(const ov::Any& v) {
+        if (v.is<int64_t>()) return "int64";
+        if (v.is<uint64_t>()) return "uint64";
+        if (v.is<double>()) return "double";
+        if (v.is<bool>()) return "bool";
+        if (v.is<std::string>()) return "string";
+        if (v.is<ov::Tensor>()) return "tensor";
+        if (v.is<std::vector<int64_t>>()) return "vec_int64";
+        if (v.is<std::vector<double>>()) return "vec_double";
+        if (v.is<std::vector<std::string>>()) return "vec_string";
+        if (v.is<ov::AnyMap>()) return "map";
+        if (v.is<std::vector<ov::AnyMap>>()) return "vec_map";
+        if (v.is<Callback>()) return "callback";
+        return "other";
+    }
+
+    static void stream(const ov::AnyMap& in, int64_t count, ov::AnyMap& out) {
+        auto it = in.find("video_streamer");
+        if (it == in.end() || !it->second.is<Callback>()) {
+            throw std::runtime_error("stream requires 'video_streamer' callback");
+        }
+        const auto& cb = it->second.as<Callback>();
+        int64_t sent = 0;
+        int64_t status = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            ov::Tensor chunk(ov::element::u8, ov::Shape{1, 1, 1, 2, 2});
+            std::memset(chunk.data(), static_cast<int>(i), chunk.get_byte_size());
+            ++sent;
+            status = static_cast<int64_t>(cb(ov::AnyMap{{"video", chunk}}));
+            if (status != 0) {
+                break;
+            }
+        }
+        if (status == 0) {
+            cb(ov::AnyMap{{"end", true}});
+        }
+        out["chunks_sent"] = sent;
+        out["status"] = status;
+    }
+
+    std::string m_device;
+    ov::AnyMap m_props;
+};
+
+class EchoProvider final : public IGenericPipelineProvider {
+public:
+    std::vector<std::string> declared_tasks() const override {
+        return {MOCK_TASK};
+    }
+
+    std::string probe(const std::filesystem::path& models_path, const std::string& requested_task) const override {
+        if (!requested_task.empty() && requested_task != MOCK_TASK) {
+            return {};
+        }
+#ifdef MOCK_PROBE_ALL
+        return MOCK_TASK;
+#else
+        return std::filesystem::exists(models_path / MOCK_MARKER) ? std::string(MOCK_TASK) : std::string{};
+#endif
+    }
+
+    std::unique_ptr<IGenericRunner> create_runner(const std::string& task,
+                                                  const std::filesystem::path& models_path,
+                                                  const std::string& device,
+                                                  const ov::AnyMap& props) override {
+        if (task != MOCK_TASK) {
+            throw std::runtime_error("unexpected task " + task);
+        }
+        if (props.count("fail_create")) {
+            throw std::runtime_error("create_runner failure requested");
+        }
+        return std::make_unique<EchoRunner>(device + "@" + models_path.filename().string(), props);
+    }
+};
+
+#ifdef MOCK_EXPORT_TYPE
+// Converts MOCK_EXPORT_TYPE checkpoints. It writes two "IR" files into output_dir (dit.xml, small.xml) and reports them;
+// `--weight-format int8` asks for the compression of dit only. Options it does not know are rejected like an extension
+// rejects them: `unsupported`. `fail_after_write` throws after the files are written (cleanup tests). `dry_run` only
+// describes the result.
+class MockExporter final : public IModelExporter {
+public:
+    std::vector<std::string> declared_model_types() const override {
+        return {MOCK_EXPORT_TYPE};
+    }
+    ov::AnyMap export_model(const ov::AnyMap& request) override {
+        if (request.count("unsupported")) {
+            throw std::runtime_error("--unsupported is not supported");
+        }
+        std::vector<ov::AnyMap> submodels;
+        ov::AnyMap dit = {{"name", std::string("dit")}, {"file", std::string("dit.xml")}};
+        if (request.count("weight_format") && request.at("weight_format").as<std::string>() == "int8") {
+            dit["compression"] = ov::AnyMap{{"mode", std::string("int8_asym")}, {"ratio", 1.0}, {"group_size", int64_t{-1}}};
+        }
+        submodels.push_back(dit);
+        submodels.push_back(ov::AnyMap{{"name", std::string("small")}, {"file", std::string("small.xml")}});
+        ov::AnyMap report = {{"submodels", submodels}};
+        if (request.count("dry_run")) {
+            return report;
+        }
+        const std::filesystem::path output = request.at("output_dir").as<std::string>();
+        std::filesystem::create_directories(output);
+        for (const auto& name : {"dit.xml", "small.xml"}) {
+            std::ofstream(output / name) << "ir from " << request.at("model_dir").as<std::string>() << "\n";
+        }
+        if (request.count("fail_after_write")) {
+            throw std::runtime_error("conversion failed");
+        }
+        return report;
+    }
+};
+#endif
+
+class MockModule final : public IExtensionModule {
+public:
+    const char* name() const noexcept override {
+        return "mock_extension_" MOCK_TASK;
+    }
+    void* query_capability(CapabilityId id) noexcept override {
+        if (id == CapabilityId::GenericPipelineProvider) {
+            return static_cast<IGenericPipelineProvider*>(&m_provider);
+        }
+#ifdef MOCK_EXPORT_TYPE
+        if (id == CapabilityId::ModelExporter) {
+            return static_cast<IModelExporter*>(&m_exporter);
+        }
+#endif
+        return nullptr;
+    }
+
+private:
+    EchoProvider m_provider;
+#ifdef MOCK_EXPORT_TYPE
+    MockExporter m_exporter;
+#endif
+};
+
+}  // namespace
+
+#ifndef MOCK_NO_GENAI_ENTRY
+extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiExtensionHostInfo* host,
+                                                                  OvGenaiExtensionManifest* out) noexcept {
+    if (!host || !out || host->struct_size < sizeof(OvGenaiExtensionHostInfo)) {
+        return OV_GENAI_EXT_ERR_BAD_ARGS;
+    }
+    out->struct_size = sizeof(OvGenaiExtensionManifest);
+#    ifdef MOCK_BAD_SPI
+    out->spi_major = OV_GENAI_EXTENSION_SPI_MAJOR + 1;
+#    else
+    out->spi_major = OV_GENAI_EXTENSION_SPI_MAJOR;
+#    endif
+    out->spi_minor = OV_GENAI_EXTENSION_SPI_MINOR;
+#    ifdef MOCK_BAD_ABI
+    out->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags() ^ OV_EXT_TOOLCHAIN_CXX11_ABI_MASK;
+#    else
+    out->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();
+#    endif
+    out->name = "mock_extension";
+    out->version = "1";
+    try {
+        out->module = new MockModule();
+    } catch (...) {
+        return OV_GENAI_EXT_ERR_INTERNAL;
+    }
+    out->destroy = [](IExtensionModule* module) {
+        delete static_cast<MockModule*>(module);
+    };
+    return OV_GENAI_EXT_OK;
+}
+#else
+extern "C" OV_GENAI_EXTENSION_EXPORT int mock_unrelated_symbol() {
+    return 0;
+}
+#endif
+
+#ifdef MOCK_OV_CREATE_EXTENSIONS
+extern "C" OPENVINO_EXTENSION_C_API void create_extensions(std::vector<ov::Extension::Ptr>& ext) {
+    ext.clear();
+}
+#endif
+
+#ifdef MOCK_OV_FAIL
+extern "C" OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtensionManifest*) {
+    return OV_EXT_STATUS_INTERNAL_ERROR;
+}
+#endif

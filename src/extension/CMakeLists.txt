@@ -1,0 +1,94 @@
+# Copyright (C) 2018-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# GenAI extension: engine library + extension shared library + tests.
+# Rules (see AGENTS.md): sources are listed explicitly (G12); the extension never links openvino_genai (G4).
+
+include(cmake/dependencies.cmake)
+
+set(GENAI_EXT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+set(GENAI_EXT_ENGINE_SOURCES
+    src/engine/core/bounded_thread_pool.cpp
+    src/engine/core/dynamic_weights.cpp
+    src/engine/core/engine_core.cpp
+    src/engine/core/logger.cpp
+    src/engine/core/module_print_config.cpp
+    src/engine/core/pipeline_impl.cpp
+    src/engine/core/pipeline_runtime_context.cpp
+    src/engine/environment/pipeline_environment.cpp
+    src/engine/schema/execution_mode.cpp
+    src/engine/schema/module_data_type.cpp
+    src/engine/utils/compile_cache_resolver.cpp
+    src/engine/utils/env_utils.cpp
+    src/engine/utils/model_path_resolver.cpp
+    src/engine/utils/numpy_utils.cpp
+    src/engine/utils/port_type_check.cpp
+    src/engine/utils/profiler.cpp
+    src/engine/utils/safetensors_reader.cpp
+    src/engine/utils/tensor_dump.cpp
+    src/engine/utils/tensor_utils.cpp
+    src/engine/utils/type_conversion.cpp
+    src/engine/utils/yaml_cfg_auto_padding.cpp
+    src/engine/utils/yaml_utils.cpp
+    src/modules/common/io/md_io.cpp
+    src/modules/common/loop/loop_module.cpp
+    src/modules/common/register_common_modules.cpp)
+
+add_library(openvino_genai_extension_engine STATIC ${GENAI_EXT_ENGINE_SOURCES})
+target_include_directories(openvino_genai_extension_engine PUBLIC
+    "${GENAI_EXT_ROOT}/src"
+    "${GENAI_EXT_ROOT}/src/engine/include"
+    "${OpenVINOGenAI_SOURCE_DIR}/src/cpp/include")
+target_link_libraries(openvino_genai_extension_engine PUBLIC openvino::runtime openvino::threading yaml-cpp
+                      nlohmann_json::nlohmann_json)
+set_target_properties(openvino_genai_extension_engine PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+
+include(cmake/converter.cmake)
+include(cmake/families.cmake)
+include(cmake/flashvsr_runtime.cmake)
+
+# Capability layer: module types whose model dependent part families plug in (see AGENTS.md).
+set(GENAI_EXT_CAPABILITY_SOURCES
+    src/capabilities/capability.cpp
+    src/capabilities/capability_module.cpp
+    src/capabilities/capability_registry.cpp
+    src/capabilities/module_registrar.cpp
+    src/capabilities/register_capabilities.cpp
+    src/capabilities/generation/denoiser_loop/denoiser_loop.cpp
+    src/capabilities/generation/vae_decoder/vae_decoder.cpp
+    src/capabilities/preprocess/video_preprocess/video_preprocess.cpp)
+
+add_library(openvino_genai_extension_capabilities STATIC ${GENAI_EXT_CAPABILITY_SOURCES})
+target_link_libraries(openvino_genai_extension_capabilities PUBLIC openvino_genai_extension_engine)
+set_target_properties(openvino_genai_extension_capabilities PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+
+add_library(openvino_genai_extension SHARED
+    src/entry/extension_entry.cpp
+    src/entry/composable_provider.cpp
+    src/entry/model_exporter.cpp
+    src/entry/pipeline_runner.cpp
+    ${GENAI_EXT_FAMILY_SOURCES})
+target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
+if(GENAI_EXT_WITH_CONVERTER)
+    target_include_directories(openvino_genai_extension SYSTEM PRIVATE ${GENAI_EXT_CONVERTER_INCLUDE_DIRS})
+endif()
+target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_capabilities
+                      openvino_genai_extension_engine)
+set_target_properties(openvino_genai_extension PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/openvino_genai/")
+if(LINUX)
+    target_link_options(openvino_genai_extension PRIVATE
+        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/version_script.map" "LINKER:--exclude-libs,ALL" "LINKER:--no-undefined")
+endif()
+
+enable_testing()
+add_subdirectory(tests)

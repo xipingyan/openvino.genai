@@ -1,0 +1,193 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "entry/pipeline_runner.hpp"
+
+#include <yaml-cpp/yaml.h>
+
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+
+#include "engine/environment/pipeline_environment.hpp"
+#include "engine/utils/streamer_utils.hpp"
+#include "openvino/genai/generic_pipeline.hpp"
+#include "engine/utils/yaml_utils.hpp"
+#include "openvino/core/except.hpp"
+
+namespace ov {
+namespace genai {
+namespace pipeline {
+namespace ext {
+
+namespace {
+
+constexpr const char* kDefaultYaml = "pipeline.yaml";
+constexpr const char* kConfigProperty = "pipeline_config";
+constexpr const char* kCacheDirProperty = "cache_dir";
+
+std::string read_text(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    OPENVINO_ASSERT(in.good(), "Cannot open pipeline config '", path.string(), "'");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+void replace_all(std::string& text, const std::string& from, const std::string& to) {
+    for (size_t pos = text.find(from); pos != std::string::npos; pos = text.find(from, pos + to.size())) {
+        text.replace(pos, from.size(), to);
+    }
+}
+
+std::string scalar_to_string(const std::string& key, const ov::Any& value) {
+    if (value.is<std::string>()) return value.as<std::string>();
+    if (value.is<bool>()) return value.as<bool>() ? "true" : "false";
+    if (value.is<int64_t>()) return std::to_string(value.as<int64_t>());
+    if (value.is<uint64_t>()) return std::to_string(value.as<uint64_t>());
+    if (value.is<double>()) return value.as<std::string>();
+    OPENVINO_THROW("property '", key, "' must be a string, bool or number");
+}
+
+// G14: a model directory must not name libraries to load.
+void reject_library_keys(const YAML::Node& root) {
+    for (const char* key : {"model_provider_paths", "plugin"}) {
+        OPENVINO_ASSERT(!root[key], "pipeline.yaml must not declare '", key, "': libraries are loaded only via add_extension()");
+        if (root["global_context"]) {
+            OPENVINO_ASSERT(!root["global_context"][key], "pipeline.yaml must not declare '", key, "'");
+        }
+    }
+}
+
+void apply_properties(YAML::Node& root, const ov::AnyMap& properties) {
+    YAML::Node modules = root["pipeline_modules"];
+    OPENVINO_ASSERT(modules && modules.IsMap(), "pipeline.yaml has no 'pipeline_modules'");
+    std::string cache_dir;
+    for (const auto& [key, value] : properties) {
+        if (key == kConfigProperty) continue;
+        if (key == kCacheDirProperty) {
+            cache_dir = scalar_to_string(key, value);
+            continue;
+        }
+        const auto dot = key.find('.');
+        OPENVINO_ASSERT(dot != std::string::npos && dot > 0 && dot + 1 < key.size(),
+                        "unknown property '", key, "' (expected '", kConfigProperty, "', '", kCacheDirProperty,
+                        "' or '<module>.<param>')");
+        const std::string module = key.substr(0, dot);
+        const std::string param = key.substr(dot + 1);
+        OPENVINO_ASSERT(modules[module], "property '", key, "': pipeline.yaml has no module '", module, "'");
+        modules[module]["params"][param] = scalar_to_string(key, value);
+    }
+    if (!cache_dir.empty()) {
+        for (auto it = modules.begin(); it != modules.end(); ++it) {
+            YAML::Node params = it->second["params"];
+            if (params && params[kCacheDirProperty]) {
+                params[kCacheDirProperty] = (std::filesystem::path(cache_dir) / it->first.as<std::string>()).string();
+            }
+        }
+    }
+}
+
+// The engine may keep port values after generate() returns; the canonical callback must not outlive the call.
+struct CallbackSlot {
+    ov::genai::GenericStreamerCallback callback;
+};
+
+class CallbackVideoStreamer final : public ov::genai::VideoStreamerBase {
+public:
+    explicit CallbackVideoStreamer(std::shared_ptr<CallbackSlot> slot) : m_slot(std::move(slot)) {}
+
+    ov::genai::StreamingStatus write(const ov::Tensor& frames) override {
+        if (!m_slot->callback) {
+            return ov::genai::StreamingStatus::STOP;
+        }
+        return m_slot->callback(ov::AnyMap{{"video", frames}});
+    }
+
+    void end() override {
+        if (m_slot->callback) {
+            m_slot->callback(ov::AnyMap{{"end", true}});
+        }
+    }
+
+private:
+    std::shared_ptr<CallbackSlot> m_slot;
+};
+
+// Canonical scalars are int64 / double / callbacks; ports are declared as Int / Float / VideoStreamerVariantPtr.
+ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical,
+                            const ov::pipeline::PipelineDesc& desc,
+                            std::vector<std::shared_ptr<CallbackSlot>>& slots) {
+    ov::AnyMap result = canonical;
+    for (const auto& [name, module] : desc.main_pipeline_desc) {
+        if (module->type_name != ov::pipeline::kParameterModuleTypeName) continue;
+        for (const auto& port : module->outputs) {
+            auto it = result.find(port.name);
+            if (it == result.end()) {
+                // An optional streamer is "absent" as an inactive streamer, like the mx samples pass it.
+                if (port.dt_type == ov::pipeline::DataType::VideoStreamerVariantPtr) {
+                    result[port.name] = ov::Any(std::make_shared<ov::genai::VideoStreamerVariant>(std::monostate{}));
+                }
+                continue;
+            }
+            if (port.dt_type == ov::pipeline::DataType::Int && it->second.is<int64_t>()) {
+                it->second = ov::Any(static_cast<int>(it->second.as<int64_t>()));
+            } else if (port.dt_type == ov::pipeline::DataType::Float && it->second.is<double>()) {
+                it->second = ov::Any(static_cast<float>(it->second.as<double>()));
+            } else if (port.dt_type == ov::pipeline::DataType::VideoStreamerVariantPtr &&
+                       it->second.is<ov::genai::GenericStreamerCallback>()) {
+                auto slot = std::make_shared<CallbackSlot>();
+                slot->callback = it->second.as<ov::genai::GenericStreamerCallback>();
+                slots.push_back(slot);
+                std::shared_ptr<ov::genai::VideoStreamerBase> streamer = std::make_shared<CallbackVideoStreamer>(slot);
+                it->second = ov::Any(std::make_shared<ov::genai::VideoStreamerVariant>(std::move(streamer)));
+            }
+        }
+    }
+    return result;
+}
+
+}  // namespace
+
+PipelineRunner::PipelineRunner(const std::filesystem::path& models_path,
+                               const std::string& device,
+                               const ov::AnyMap& properties,
+                               spi::IHostServices& host,
+                               std::shared_ptr<ov::pipeline::ModuleFactory> factory) {
+    const auto config_it = properties.find(kConfigProperty);
+    const std::string config_name = config_it != properties.end() ? config_it->second.as<std::string>() : kDefaultYaml;
+    std::string text = read_text(models_path / config_name);
+    replace_all(text, "${device}", device);
+
+    YAML::Node root = YAML::Load(text);
+    reject_library_keys(root);
+    apply_properties(root, properties);
+    root.remove("task");  // consumed by probe(); not part of the engine schema
+
+    auto desc = ov::pipeline::utils::load_config_from_node(root, models_path.string());
+    OPENVINO_ASSERT(desc != nullptr, "Failed to parse '", (models_path / config_name).string(), "'");
+    m_desc = desc;
+
+    auto env = std::make_shared<ov::pipeline::PipelineEnvironment>(
+        std::move(factory), ov::pipeline::PipelineEnvironment::borrow_core(host.core()));
+    m_impl = std::make_shared<ov::pipeline::ModulePipelineImpl>(desc, ov::AnyMap{}, env);
+}
+
+ov::AnyMap PipelineRunner::generate(const ov::AnyMap& canonical_inputs) {
+    std::vector<std::shared_ptr<CallbackSlot>> slots;
+    ov::AnyMap inputs = to_engine_inputs(canonical_inputs, *m_desc, slots);
+    struct SlotCleaner {
+        std::vector<std::shared_ptr<CallbackSlot>>& slots;
+        ~SlotCleaner() {
+            for (auto& slot : slots) slot->callback = nullptr;
+        }
+    } cleaner{slots};
+    m_impl->generate(inputs);
+    return m_impl->get_outputs();
+}
+
+}  // namespace ext
+}  // namespace pipeline
+}  // namespace genai
+}  // namespace ov

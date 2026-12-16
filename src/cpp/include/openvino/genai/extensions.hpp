@@ -4,6 +4,7 @@
 #pragma once
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -12,6 +13,7 @@
 
 #include "openvino/core/any.hpp"
 #include "openvino/core/extension.hpp"
+#include "openvino/genai/visibility.hpp"
 
 namespace ov {
 namespace genai {
@@ -54,6 +56,36 @@ inline std::pair<std::string, ov::Any> extensions(const std::vector<std::shared_
         std::vector<std::variant<std::filesystem::path, std::shared_ptr<ov::Extension>>>{extension_list.begin(),
                                                                                          extension_list.end()});
 }
+
+/**
+ * @brief Loads an extension library explicitly. The library may be an OpenVINO runtime extension, a GenAI extension
+ * or both; GenAI extensions become available to ov::genai::GenericPipeline. Calling it again with the same path is a
+ * no-op. Throws ov::Exception and leaves no state behind if the library is rejected.
+ */
+OPENVINO_GENAI_EXPORTS void add_extension(const std::filesystem::path& library_path);
+
+/** @brief Adds an ov::Extension object to the OpenVINO Core used by GenAI pipelines. */
+OPENVINO_GENAI_EXPORTS void add_extension(const std::shared_ptr<ov::Extension>& extension);
+
+/** @brief Adds ov::Extension objects to the OpenVINO Core used by GenAI pipelines. */
+OPENVINO_GENAI_EXPORTS void add_extension(const std::vector<std::shared_ptr<ov::Extension>>& extensions);
+
+/**
+ * @brief Converts a checkpoint with the GenAI extension (loaded with add_extension()) that declares `model_type` (the
+ * top level `model_type` of its config.json). Used by `genai-cli export --extension`.
+ * @param options genai-cli export options the user set, keyed by long name with '_' (e.g. `weight_format`); canonical
+ * values only. The extension throws for options it does not support, before it reads any weight.
+ * @param dry_run only validate the options and describe the result: nothing is read or written.
+ * @return the conversion report (`submodels`: written IRs with their weight compression, `ov_extensions`: the loaded
+ * libraries that are OpenVINO runtime extensions), or std::nullopt if no loaded extension declares `model_type`: the
+ * caller then converts the model itself.
+ */
+OPENVINO_GENAI_EXPORTS std::optional<ov::AnyMap> export_model_with_extensions(
+    const std::string& model_type,
+    const std::filesystem::path& model_dir,
+    const std::filesystem::path& output_dir,
+    const ov::AnyMap& options = {},
+    bool dry_run = false);
 
 }  // namespace genai
 }  // namespace ov
