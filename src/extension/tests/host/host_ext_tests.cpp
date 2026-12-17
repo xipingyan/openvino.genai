@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -377,4 +378,61 @@ TEST_F(HostExtensionTest, ConcurrentLoadAndConstruct) {
 
 TEST_F(HostExtensionTest, ExtensionObjectOverloadsDelegateToCore) {
     EXPECT_NO_THROW(ov::genai::add_extension(std::vector<std::shared_ptr<ov::Extension>>{}));
+}
+
+TEST_F(HostExtensionTest, ExportIsNulloptForModelTypesNoExtensionDeclares) {
+    // Neither mock_ok (no ModelExporter capability, an optional SPI 1.1 capability) nor any other loaded extension
+    // declares "llama": the caller converts the model itself.
+    EXPECT_FALSE(ov::genai::export_model_with_extensions("llama", "/model", "/out").has_value());
+}
+
+TEST_F(HostExtensionTest, DryRunDescribesTheConversionWithoutWritingAnything) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_dry_run_" + std::to_string(::getpid()));
+    const auto report = ov::genai::export_model_with_extensions(
+        "mock_model", "/model", out, ov::AnyMap{{"weight_format", std::string("int8")}}, /*dry_run=*/true);
+    ASSERT_TRUE(report.has_value());
+    EXPECT_FALSE(std::filesystem::exists(out));
+    const auto submodels = report->at("submodels").as<std::vector<ov::AnyMap>>();
+    ASSERT_EQ(submodels.size(), 2u);
+    EXPECT_EQ(submodels[0].at("name").as<std::string>(), "dit");
+    EXPECT_EQ(submodels[0].at("compression").as<ov::AnyMap>().at("mode").as<std::string>(), "int8_asym");
+    EXPECT_EQ(submodels[1].count("compression"), 0u);
+}
+
+TEST_F(HostExtensionTest, ExportRunsInProcessAndReportsTheOpenVinoExtensions) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_export_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(out);
+    const auto report = ov::genai::export_model_with_extensions("mock_model", "/model", out);
+    ASSERT_TRUE(report.has_value());
+    EXPECT_TRUE(std::filesystem::exists(out / "dit.xml"));
+    EXPECT_TRUE(std::filesystem::exists(out / "small.xml"));
+    // The libraries loaded with an OpenVINO entry point (mock_exporter exports create_extensions), added by the host.
+    const auto ov_extensions = report->at("ov_extensions").as<std::vector<std::string>>();
+    EXPECT_TRUE(std::any_of(ov_extensions.begin(), ov_extensions.end(), [](const std::string& path) {
+        return path.find("mock_exporter") != std::string::npos;
+    }));
+    // Other model types are still not declared.
+    EXPECT_FALSE(ov::genai::export_model_with_extensions("llama", "/model", out).has_value());
+    std::filesystem::remove_all(out);
+}
+
+TEST_F(HostExtensionTest, ExtensionRejectingAnOptionFailsWithoutFallback) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    const auto msg = error_of([] {
+        ov::genai::export_model_with_extensions("mock_model", "/model", "/out", ov::AnyMap{{"unsupported", true}});
+    });
+    EXPECT_NE(msg.find("--unsupported is not supported"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("mock_exporter"), std::string::npos) << msg;  // names the extension
+}
+
+TEST_F(HostExtensionTest, FailedConversionPropagatesTheExtensionError) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_export_fail_" + std::to_string(::getpid()));
+    const auto msg = error_of([&] {
+        ov::genai::export_model_with_extensions("mock_model", "/model", out, ov::AnyMap{{"fail_after_write", true}});
+    });
+    EXPECT_NE(msg.find("conversion failed"), std::string::npos) << msg;
+    std::filesystem::remove_all(out);
 }

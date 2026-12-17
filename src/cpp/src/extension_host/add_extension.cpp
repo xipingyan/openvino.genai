@@ -22,5 +22,13 @@ void add_extension(const std::vector<std::shared_ptr<ov::Extension>>& extensions
     utils::singleton_core().add_extension(extensions);
 }
 
+std::optional<ov::AnyMap> export_model_with_extensions(const std::string& model_type,
+                                                       const std::filesystem::path& model_dir,
+                                                       const std::filesystem::path& output_dir,
+                                                       const ov::AnyMap& options,
+                                                       bool dry_run) {
+    return detail::ExtensionRegistry::instance().export_model(model_type, model_dir, output_dir, options, dry_run);
+}
+
 }  // namespace genai
 }  // namespace ov

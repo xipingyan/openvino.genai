@@ -288,6 +288,34 @@ void init_generic_pipeline(py::module_& m) {
             ov::genai::add_extension(extensions);
         },
         py::arg("extensions"));
+    m.def(
+        "export_model_with_extensions",
+        [](const std::string& model_type,
+           const std::filesystem::path& model_dir,
+           const std::filesystem::path& output_dir,
+           const py::dict& options,
+           bool dry_run) -> py::object {
+            InputContext ctx;
+            const ov::AnyMap props = dict_to_any_map(options, ctx, "options");
+            std::optional<ov::AnyMap> report;
+            {
+                py::gil_scoped_release release;
+                report = ov::genai::export_model_with_extensions(model_type, model_dir, output_dir, props, dry_run);
+            }
+            if (!report) {
+                return py::none();
+            }
+            return any_map_to_dict(*report);
+        },
+        py::arg("model_type"),
+        py::arg("model_dir"),
+        py::arg("output_dir"),
+        py::arg("options") = py::dict(),
+        py::arg("dry_run") = false,
+        "Converts a checkpoint of `model_type` with the loaded GenAI extension that declares it and returns the report "
+        "(dict: `submodels`, `ov_extensions`), or None if no loaded extension declares `model_type`. `options` are the "
+        "genai-cli export options by long name with '_'; the extension raises for options it does not support. "
+        "dry_run only validates and describes the result.");
 
     py::class_<ov::genai::GenericPipeline>(m,
                                            "GenericPipeline",

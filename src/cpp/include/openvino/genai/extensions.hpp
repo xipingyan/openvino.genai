@@ -4,6 +4,7 @@
 #pragma once
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -68,6 +69,23 @@ OPENVINO_GENAI_EXPORTS void add_extension(const std::shared_ptr<ov::Extension>& 
 
 /** @brief Adds ov::Extension objects to the OpenVINO Core used by GenAI pipelines. */
 OPENVINO_GENAI_EXPORTS void add_extension(const std::vector<std::shared_ptr<ov::Extension>>& extensions);
+
+/**
+ * @brief Converts a checkpoint with the GenAI extension (loaded with add_extension()) that declares `model_type` (the
+ * top level `model_type` of its config.json). Used by `genai-cli export --extension`.
+ * @param options genai-cli export options the user set, keyed by long name with '_' (e.g. `weight_format`); canonical
+ * values only. The extension throws for options it does not support, before it reads any weight.
+ * @param dry_run only validate the options and describe the result: nothing is read or written.
+ * @return the conversion report (`submodels`: written IRs with their weight compression, `ov_extensions`: the loaded
+ * libraries that are OpenVINO runtime extensions), or std::nullopt if no loaded extension declares `model_type`: the
+ * caller then converts the model itself.
+ */
+OPENVINO_GENAI_EXPORTS std::optional<ov::AnyMap> export_model_with_extensions(
+    const std::string& model_type,
+    const std::filesystem::path& model_dir,
+    const std::filesystem::path& output_dir,
+    const ov::AnyMap& options = {},
+    bool dry_run = false);
 
 }  // namespace genai
 }  // namespace ov

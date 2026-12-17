@@ -149,6 +149,31 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
     }
     std::set<std::string> unique(result->tasks.begin(), result->tasks.end());
     OPENVINO_ASSERT(unique.size() == result->tasks.size(), where, ": declares a task more than once");
+
+    // Optional capability of SPI >= 1.1: converting the checkpoints of the declared model types.
+    if (manifest.spi_minor >= 1) {
+        try {
+            result->exporter =
+                static_cast<spi::IModelExporter*>(manifest.module->query_capability(spi::CapabilityId::ModelExporter));
+            if (result->exporter != nullptr) {
+                result->model_types = result->exporter->declared_model_types();
+            }
+        } catch (const ov::Exception&) {
+            throw;
+        } catch (const std::exception& e) {
+            OPENVINO_THROW(where, ": ", e.what());
+        }
+        if (result->exporter != nullptr) {
+            OPENVINO_ASSERT(!result->model_types.empty(), where, ": ModelExporter declares no model types");
+            for (const auto& model_type : result->model_types) {
+                OPENVINO_ASSERT(!model_type.empty(), where, ": declares an empty model type");
+            }
+            std::set<std::string> unique_types(result->model_types.begin(), result->model_types.end());
+            OPENVINO_ASSERT(unique_types.size() == result->model_types.size(),
+                            where,
+                            ": declares a model type more than once");
+        }
+    }
     return result;
 }
 
@@ -207,10 +232,22 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
                                 existing->path.string(),
                                 "'");
             }
+            for (const auto& model_type : loaded->model_types) {
+                OPENVINO_ASSERT(std::find(existing->model_types.begin(), existing->model_types.end(), model_type) ==
+                                    existing->model_types.end(),
+                                "GenAI extension '",
+                                path.string(),
+                                "' declares model type '",
+                                model_type,
+                                "' which is already declared by '",
+                                existing->path.string(),
+                                "'");
+            }
         }
     }
     if (ov_entry) {
         utils::singleton_core().add_extension(path);  // OpenVINO runs its own handshake and pins the library
+        m_ov_extension_paths.push_back(path);
     }
 
     if (loaded) {
@@ -272,6 +309,46 @@ RouteMatch ExtensionRegistry::resolve(const std::string& requested_task, const s
         OPENVINO_THROW("ambiguous GenericPipeline route for '", models_path.string(), "':", ss.str());
     }
     return matches.front();
+}
+
+std::optional<ov::AnyMap> ExtensionRegistry::export_model(const std::string& model_type,
+                                                          const std::filesystem::path& model_dir,
+                                                          const std::filesystem::path& output_dir,
+                                                          const ov::AnyMap& options,
+                                                          bool dry_run) {
+    std::shared_ptr<LoadedExtension> owner;
+    std::vector<std::string> ov_extensions;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& extension : m_extensions) {
+            if (std::find(extension->model_types.begin(), extension->model_types.end(), model_type) !=
+                extension->model_types.end()) {
+                owner = extension;  // at most one: add_library rejects duplicate model types
+                break;
+            }
+        }
+        for (const auto& path : m_ov_extension_paths) {
+            ov_extensions.push_back(path.string());
+        }
+    }
+    if (!owner) {
+        return std::nullopt;
+    }
+
+    ov::AnyMap request = options;
+    request["model_type"] = model_type;
+    request["model_dir"] = model_dir.string();
+    request["output_dir"] = output_dir.string();
+    if (dry_run) {
+        request["dry_run"] = true;
+    }
+    try {
+        ov::AnyMap report = owner->exporter->export_model(request);
+        report["ov_extensions"] = ov_extensions;
+        return report;
+    } catch (const std::exception& e) {
+        OPENVINO_THROW("GenAI extension '", owner->path.string(), "': ", e.what());
+    }
 }
 
 }  // namespace detail

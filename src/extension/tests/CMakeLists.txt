@@ -49,6 +49,10 @@ add_mock_extension(mock_probe_all DEFINITIONS MOCK_TASK="ext_probe_all" MOCK_PRO
 add_mock_extension(mock_dual DEFINITIONS MOCK_TASK="ext_dual" MOCK_MARKER="dual.marker" MOCK_OV_CREATE_EXTENSIONS)
 add_mock_extension(mock_ov_fail DEFINITIONS MOCK_TASK="ext_ov_fail" MOCK_OV_FAIL)
 add_mock_extension(mock_ov_only DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_OV_CREATE_EXTENSIONS)
+add_mock_extension(mock_exporter DEFINITIONS MOCK_TASK="ext_exporter" MOCK_MARKER="exporter.marker"
+                   MOCK_EXPORT_TYPE="mock_model" MOCK_OV_CREATE_EXTENSIONS)
+add_mock_extension(mock_exporter_dup DEFINITIONS MOCK_TASK="ext_exporter_dup" MOCK_MARKER="exporter_dup.marker"
+                   MOCK_EXPORT_TYPE="mock_model")
 
 function(add_host_test name source)
     add_executable(${name} ${source})
@@ -57,7 +61,7 @@ function(add_host_test name source)
         MOCK_EXT_DIR="${MOCK_OUT_DIR}"
         $<$<BOOL:${UNIX}>:MOCK_EXT_SUFFIX=".so">)
     add_dependencies(${name} mock_ok mock_ok2 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry mock_probe_all
-                     mock_dual mock_ov_fail mock_ov_only)
+                     mock_dual mock_ov_fail mock_ov_only mock_exporter mock_exporter_dup)
     set_target_properties(${name} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
     add_test(NAME ${name} COMMAND ${name})
@@ -96,6 +100,21 @@ if(TARGET openvino_genai_extension AND GENAI_EXT_WITH_DEMO_FAMILY)
     endif()
 endif()
 
+# genai-cli export --extension with the real extension library (CPU only, stub converter). Needs the OpenVINO runtime
+# extension library (cmake -DGENAI_EXT_OV_RUNTIME_EXTENSION=<path to libopenvino_runtime_extension.so>).
+if(TARGET openvino_genai_extension AND ENABLE_PYTHON AND TARGET py_openvino_genai AND Python3_EXECUTABLE
+   AND GENAI_EXT_OV_RUNTIME_EXTENSION)
+    add_test(NAME ov_genai_ext_cli_export_python_tests
+             COMMAND ${CMAKE_COMMAND} -E env
+                     GENAI_EXT_LIBRARY=$<TARGET_FILE:openvino_genai_extension>
+                     GENAI_EXT_WITH_CONVERTER=${GENAI_EXT_WITH_CONVERTER}
+                     MOCK_EXPORTER=$<TARGET_FILE:mock_exporter>
+                     OV_RUNTIME_EXTENSION=${GENAI_EXT_OV_RUNTIME_EXTENSION}
+                     OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
+                     GENAI_PY_SRC=${OpenVINOGenAI_SOURCE_DIR}/src/python
+                     ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/python/test_genai_cli_export.py")
+endif()
+
 # Capability layer tests (CPU only, no model data).
 add_executable(ov_genai_capability_tests capabilities/capability_registry_tests.cpp)
 target_link_libraries(ov_genai_capability_tests PRIVATE openvino_genai_extension_capabilities gtest_main)
@@ -117,4 +136,16 @@ if(TARGET openvino_genai_flashvsr_runtime)
     set_target_properties(ov_genai_flashvsr_runtime_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
     add_test(NAME ov_genai_flashvsr_runtime_tests COMMAND ov_genai_flashvsr_runtime_tests)
+endif()
+
+# The restricted torch pickle reader of the model converter (G16: a malicious checkpoint must not run anything).
+if(GENAI_EXT_WITH_CONVERTER)
+    add_executable(ov_genai_torch_pickle_loader_tests
+        families/flashvsr/torch_pickle_loader_tests.cpp
+        "${GENAI_EXT_ROOT}/src/modeling_sdk/safetensors_utils/torch_pickle_loader.cpp")
+    target_include_directories(ov_genai_torch_pickle_loader_tests PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
+    target_link_libraries(ov_genai_torch_pickle_loader_tests PRIVATE openvino::runtime gtest_main)
+    set_target_properties(ov_genai_torch_pickle_loader_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+    add_test(NAME ov_genai_torch_pickle_loader_tests COMMAND ov_genai_torch_pickle_loader_tests)
 endif()

@@ -62,3 +62,14 @@ none yet.
    property), each with a top level `task:` and `global_context.model_type`; `${device}` is replaced by the constructor's
    device. The family's source templates live in `families/<name>/pipeline_templates/`; the converter copies them into the
    model directory. There is no consistency check against any other repository.
+5. A family with a converter (`converter:` other than `none` in `families.yaml`, plus `model_types`) defines
+   `ov::AnyMap export_model_<name>(ov::Core& core, const ov::AnyMap& request)` (see `families/flashvsr/convert/export_model.cpp`;
+   `core` is the host Core with the loaded OpenVINO runtime extensions, e.g. for `ov::create_op` of the `ve1` operations) and
+   lists its sources in `family.cmake` inside `if(GENAI_EXT_WITH_CONVERTER)`: the converter needs OpenVINO developer headers
+   (`-DGENAI_EXT_OV_SOURCE_DIR=<OpenVINO source tree>`, see `cmake/converter.cmake`); without them it is not built and the
+   extension does not declare `ModelExporter`. Graph builders share the runtime headers of the family (constants, IO names)
+   instead of redefining them. `genai-cli export --extension <lib>` calls it in process for that `model_type` (SPI
+   `ModelExporter`): it validates the genai-cli options before reading a weight (`dry_run` only validates), converts the
+   original checkpoint with the family's modeling code, writes the whole bundle and returns a report with the weight
+   compression it wants per IR (genai-cli runs NNCF). Unsupported options must throw; options the user did not set use the
+   family's defaults.
