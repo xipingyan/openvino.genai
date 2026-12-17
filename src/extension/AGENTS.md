@@ -58,4 +58,7 @@ none yet.
    `ov::genai::pipeline::ext::register_<name>(ov::pipeline::ModuleRegistrar&)`.
 3. Implement the capabilities you can as strategies (see `families/flashvsr/strategies`); the rest are private modules
    derived from `ov::pipeline::IBaseModule` (see `families/demo_scale_add`).
-4. A model directory contains `pipeline.yaml` with a top level `task:`; `${device}` is replaced by the constructor's device.
+4. A model directory contains one or more `pipeline*.yaml` (default `pipeline.yaml`, others selected with the `pipeline_config`
+   property), each with a top level `task:` and `global_context.model_type`; `${device}` is replaced by the constructor's
+   device. The family's source templates live in `families/<name>/pipeline_templates/`; the converter copies them into the
+   model directory. There is no consistency check against any other repository.

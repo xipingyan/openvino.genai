@@ -19,9 +19,13 @@ Pipeline properties (`GenericPipeline` constructor): `pipeline_config` (yaml nam
 `pipeline.yaml`), `cache_dir` (prefix for every module that declares a `cache_dir` param), `<module>.<param>`
 (overrides a module param). Other keys are rejected.
 
+FlashVSR bundles ship `pipeline.yaml` (output resolution selected per call with the `out_w`/`out_h` inputs, multiples of
+128, 0 = 1080p default) and variants such as `pipeline_1080p.yaml` (fixed 1080p) and `pipeline_long_video_*.yaml`
+(per-chunk loop); see the headers in `src/families/flashvsr/pipeline_templates/`.
+
 Python sample: [samples/python/generic_pipeline.py](samples/python/generic_pipeline.py) (FlashVSR). It reads and writes
 video with OpenCV, like the other GenAI samples, so install the common sample requirements first:
 `pip install -r ../../samples/deployment-requirements.txt` (provides `opencv-python`; `numpy` comes with OpenVINO). No
 external `ffmpeg` is needed.
 
-Checks: `tools/check_purity.py`, `tools/pipeline_templates.py --check`.
+Checks: `tools/check_purity.py`.
