@@ -47,6 +47,7 @@ set_target_properties(openvino_genai_extension_engine PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
 
+include(cmake/converter.cmake)
 include(cmake/families.cmake)
 include(cmake/flashvsr_runtime.cmake)
 
@@ -71,9 +72,13 @@ set_target_properties(openvino_genai_extension_capabilities PROPERTIES
 add_library(openvino_genai_extension SHARED
     src/entry/extension_entry.cpp
     src/entry/composable_provider.cpp
+    src/entry/model_exporter.cpp
     src/entry/pipeline_runner.cpp
     ${GENAI_EXT_FAMILY_SOURCES})
 target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
+if(GENAI_EXT_WITH_CONVERTER)
+    target_include_directories(openvino_genai_extension SYSTEM PRIVATE ${GENAI_EXT_CONVERTER_INCLUDE_DIRS})
+endif()
 target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_capabilities
                       openvino_genai_extension_engine)
 set_target_properties(openvino_genai_extension PROPERTIES

@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "entry/composable_provider.hpp"
+#include "entry/model_exporter.hpp"
 #include "families/family_registry.hpp"
 #include "openvino/genai/extension/extension_spi.hpp"
 
@@ -15,20 +16,27 @@ using namespace ov::genai;
 class GenAIExtensionModule final : public spi::IExtensionModule {
 public:
     explicit GenAIExtensionModule(spi::IHostServices* host)
-        : m_provider(host, pipeline::ext::builtin_families()) {}
+        : m_provider(host, pipeline::ext::builtin_families()),
+          m_exporter(pipeline::ext::builtin_families(), host) {}
 
     const char* name() const noexcept override {
         return "openvino_genai_extension";
     }
 
     void* query_capability(spi::CapabilityId id) noexcept override {
-        return id == spi::CapabilityId::GenericPipelineProvider
-                   ? static_cast<spi::IGenericPipelineProvider*>(&m_provider)
-                   : nullptr;
+        switch (id) {
+        case spi::CapabilityId::GenericPipelineProvider:
+            return static_cast<spi::IGenericPipelineProvider*>(&m_provider);
+        case spi::CapabilityId::ModelExporter:
+            return m_exporter.empty() ? nullptr : static_cast<spi::IModelExporter*>(&m_exporter);
+        default:
+            return nullptr;
+        }
     }
 
 private:
     pipeline::ext::ComposablePipelineProvider m_provider;
+    pipeline::ext::ComposableModelExporter m_exporter;
 };
 
 }  // namespace

@@ -11,9 +11,11 @@
 //   MOCK_NO_GENAI_ENTRY    does not export ov_genai_query_extension
 //   MOCK_OV_CREATE_EXTENSIONS  also exports the OpenVINO `create_extensions` entry (empty list)
 //   MOCK_OV_FAIL           also exports `ov_create_runtime_extensions` that fails the OpenVINO handshake
+//   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
 
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -176,18 +178,66 @@ public:
     }
 };
 
+#ifdef MOCK_EXPORT_TYPE
+// Converts MOCK_EXPORT_TYPE checkpoints. It writes two "IR" files into output_dir (dit.xml, small.xml) and reports them;
+// `--weight-format int8` asks for the compression of dit only. Options it does not know are rejected like an extension
+// rejects them: `unsupported`. `fail_after_write` throws after the files are written (cleanup tests). `dry_run` only
+// describes the result.
+class MockExporter final : public IModelExporter {
+public:
+    std::vector<std::string> declared_model_types() const override {
+        return {MOCK_EXPORT_TYPE};
+    }
+    ov::AnyMap export_model(const ov::AnyMap& request) override {
+        if (request.count("unsupported")) {
+            throw std::runtime_error("--unsupported is not supported");
+        }
+        std::vector<ov::AnyMap> submodels;
+        ov::AnyMap dit = {{"name", std::string("dit")}, {"file", std::string("dit.xml")}};
+        if (request.count("weight_format") && request.at("weight_format").as<std::string>() == "int8") {
+            dit["compression"] = ov::AnyMap{{"mode", std::string("int8_asym")}, {"ratio", 1.0}, {"group_size", int64_t{-1}}};
+        }
+        submodels.push_back(dit);
+        submodels.push_back(ov::AnyMap{{"name", std::string("small")}, {"file", std::string("small.xml")}});
+        ov::AnyMap report = {{"submodels", submodels}};
+        if (request.count("dry_run")) {
+            return report;
+        }
+        const std::filesystem::path output = request.at("output_dir").as<std::string>();
+        std::filesystem::create_directories(output);
+        for (const auto& name : {"dit.xml", "small.xml"}) {
+            std::ofstream(output / name) << "ir from " << request.at("model_dir").as<std::string>() << "\n";
+        }
+        if (request.count("fail_after_write")) {
+            throw std::runtime_error("conversion failed");
+        }
+        return report;
+    }
+};
+#endif
+
 class MockModule final : public IExtensionModule {
 public:
     const char* name() const noexcept override {
         return "mock_extension_" MOCK_TASK;
     }
     void* query_capability(CapabilityId id) noexcept override {
-        return id == CapabilityId::GenericPipelineProvider ? static_cast<IGenericPipelineProvider*>(&m_provider)
-                                                           : nullptr;
+        if (id == CapabilityId::GenericPipelineProvider) {
+            return static_cast<IGenericPipelineProvider*>(&m_provider);
+        }
+#ifdef MOCK_EXPORT_TYPE
+        if (id == CapabilityId::ModelExporter) {
+            return static_cast<IModelExporter*>(&m_exporter);
+        }
+#endif
+        return nullptr;
     }
 
 private:
     EchoProvider m_provider;
+#ifdef MOCK_EXPORT_TYPE
+    MockExporter m_exporter;
+#endif
 };
 
 }  // namespace

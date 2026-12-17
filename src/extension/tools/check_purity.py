@@ -29,16 +29,20 @@ MODIFIED_WHITELIST = {
     "src/python/openvino_genai/__init__.py",
     "src/python/openvino_genai/py_openvino_genai.pyi",
     "src/CMakeLists.txt",
+    # genai-cli: `--extension` and the call of the extension converter (design section 5.4).
+    "src/python/openvino_genai/_cli/args.py",
+    "src/python/openvino_genai/_cli/main.py",
 }
 # New public / binding files outside the own directories.
 ADDED_WHITELIST = {
+    "src/python/openvino_genai/_cli/extension_export.py",
     "src/cpp/include/openvino/genai/generic_pipeline.hpp",
     "src/cpp/include/openvino/genai/extension/extension_spi.hpp",
     "src/python/py_generic_pipeline.cpp",
 }
 
 ALLOWED_NEW_EXPORT = re.compile(
-    r"GenericPipeline|ov::genai::add_extension|ov::Any::Impl<|guard variable for ov::Any::Impl<|typeinfo (name )?for ov::Any::Impl<|typeinfo (name )?for std::(vector|_Vector_base|monostate)"
+    r"GenericPipeline|ov::genai::add_extension|ov::genai::export_model_with_extensions|ov::Any::Impl<|guard variable for ov::Any::Impl<|typeinfo (name )?for ov::Any::Impl<|typeinfo (name )?for std::(vector|_Vector_base|monostate)"
 )
 
 

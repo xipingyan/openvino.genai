@@ -43,3 +43,21 @@ TEST(HostExtensionConflict, AmbiguousRouteFailsAndExplicitTaskDisambiguates) {
     EXPECT_EQ(ov::genai::GenericPipeline("ext_probe_all", dir, "CPU").task_type(), "ext_probe_all");
     std::filesystem::remove_all(dir);
 }
+
+TEST(HostExtensionConflict, DuplicateModelTypeIsRejectedAndLeavesNoState) {
+    ov::genai::add_extension(mock_path("mock_exporter"));
+    std::string msg;
+    try {
+        ov::genai::add_extension(mock_path("mock_exporter_dup"));
+    } catch (const std::exception& e) {
+        msg = e.what();
+    }
+    EXPECT_NE(msg.find("model type 'mock_model'"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("already declared"), std::string::npos) << msg;
+    // The first extension still serves the model type; the rejected one left nothing behind.
+    const auto report = ov::genai::export_model_with_extensions("mock_model", "/m", "/o", {}, /*dry_run=*/true);
+    ASSERT_TRUE(report.has_value());
+    for (const auto& path : report->at("ov_extensions").as<std::vector<std::string>>()) {
+        EXPECT_EQ(path.find("mock_exporter_dup"), std::string::npos) << path;
+    }
+}

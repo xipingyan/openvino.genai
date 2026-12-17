@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -32,6 +33,8 @@ struct LoadedExtension {
     void (*destroy)(spi::IExtensionModule*) = nullptr;
     spi::IGenericPipelineProvider* provider = nullptr;
     std::vector<std::string> tasks;
+    spi::IModelExporter* exporter = nullptr;  // optional capability (SPI 1.1)
+    std::vector<std::string> model_types;     // declared by `exporter`
 };
 
 struct RouteMatch {
@@ -53,11 +56,23 @@ public:
     /** Picks exactly one provider for the request or throws. `requested_task` may be empty. */
     RouteMatch resolve(const std::string& requested_task, const std::filesystem::path& models_path);
 
+    /**
+     * Converts a checkpoint with the extension that declares `model_type`, or returns nullopt if no loaded extension
+     * does. `options` are the user's genai-cli export options (canonical values). Throws if the extension rejects them
+     * or the conversion fails. The returned report gets the key `ov_extensions` (loaded OpenVINO runtime extensions).
+     */
+    std::optional<ov::AnyMap> export_model(const std::string& model_type,
+                                           const std::filesystem::path& model_dir,
+                                           const std::filesystem::path& output_dir,
+                                           const ov::AnyMap& options,
+                                           bool dry_run);
+
 private:
     ExtensionRegistry() = default;
 
     std::mutex m_mutex;
     std::set<std::filesystem::path> m_paths;
+    std::vector<std::filesystem::path> m_ov_extension_paths;  // loaded libraries with an OpenVINO entry point
     std::vector<std::shared_ptr<LoadedExtension>> m_extensions;
 };
 
