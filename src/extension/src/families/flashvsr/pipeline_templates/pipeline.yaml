@@ -2,8 +2,8 @@
 #
 # FlashVSR v1.1 tiny -- SINGLE-SHOT form with a RUNTIME-SELECTABLE output resolution.
 #
-# Same wiring as config.yaml (see its header for the two ways the result leaves the pipeline), plus two
-# optional pipeline inputs, `out_w` and `out_h` (Int, pixels), that choose the output resolution of one
+# Same wiring as pipeline_1080p.yaml (see its header for the two ways the result leaves the pipeline), plus
+# two pipeline inputs, `out_w` and `out_h` (Int, pixels), that choose the output resolution of one
 # generate() call:
 #   * both must be multiples of video_preprocess's `size_multiple` (128): the caller rounds up itself
 #     (1080p -> 1920x1152, 720p -> 1280x768); anything else is an error. Setting only one is an error.
@@ -16,39 +16,15 @@
 # `target_video_*` is then only the INITIAL resolution it compiles for, and should match
 # video_preprocess's default.
 #
-# This is a separate file, not an edit of config.yaml, so callers that never pass out_w/out_h keep
-# working: only the sample CLIs fill an unset declared input with an empty value; a direct facade call
-# without `out_w`/`out_h` fails with "Can't find input data".
+# Default FlashVSR pipeline (`pipeline.yaml`, used when `pipeline_config` is not set).
 #
-# Run (pass out_w/out_h as often as needed -- a pipeline_benchmark --cases file can switch per case):
-#   ./bin/intel64/Release/yaml_pipeline_sample ./samples/config_yaml/flashvsr_v1_1_tiny/config_dynamic.yaml \
-#       "video=xxx.mp4" "seed=0" out_w=1280 out_h=768 --max-frames 33 \
-#       video_streamer --output-video ./output/flashvsr_dynamic.mp4
+# `out_w`/`out_h` are declared inputs of this pipeline: pass both on every generate() call (0 selects the
+# default). Use pipeline_1080p.yaml when the resolution is fixed.
 #
-# The rest of this header is config.yaml's, unchanged.
-#
-# FlashVSR v1.1 tiny -- SINGLE-SHOT form.
-#
-# One run() denoises the whole clip into one `video_latents` tensor and one run() decodes all of it, so
-# peak host memory is O(total frames) in the latents and, unless the output is streamed (below), in the
-# decoded u8 frames. For long videos use the per-chunk loop form (config_long_video.yaml), which keeps one
-# chunk in memory at a time.
-#
-# Two ways to get the result out (the pipeline has no file writer):
-#   1. `video_streamer` (port type VideoStreamerVariantPtr), supplied by the application. With
-#      `drop_video_output_when_streaming` (true by default, set on vae_decoder below) the decoded clip is never assembled:
-#      vae_decoder streams it to the application one decoder call (a few frames) at a time, then calls
-#      end(), and `video` is left EMPTY. yaml_pipeline_sample's `video_streamer` token saves it to an .mp4
-#      at the input video's frame rate.
-#   2. `video` on the pipeline result. When the application passes no streamer, vae_decoder assembles the
-#      whole clip and `video` carries it (u8 [1, 3, F, H, W]) -- the same YAML serves both.
-#      Pass --output-video PATH without the video_streamer token to save that result after generation.
-# (SaveVideoModule, which writes an AVI inside the pipeline, still exists for tests / quick verification.)
-#
-# Run:
-#   ./bin/intel64/Release/yaml_pipeline_sample ./samples/config_yaml/flashvsr_v1_1_tiny/config.yaml \
-#       "video=xxx.mp4" "seed=0" --max-frames 121 \
-#       video_streamer --output-video ./output/flashvsr.mp4
+# Run (pass out_w/out_h as often as needed):
+#   python samples/python/generic_pipeline.py --models-path <bundle> \
+#       --input in.mp4 --output out.avi --ov-extension <...> --genai-extension <...> \
+#       --out-width 1280 --out-height 768 --max-frames 33
 
 task: video_super_resolution
 global_context:
@@ -167,7 +143,7 @@ pipeline_modules:
       target_video_height: 1152
       target_video_width: 1920
       # Per-call latent chunk of the streaming tc_decoder graph. Baked into tc_decoder.xml at export
-      # time (fixed at 1 by ovmx_model_convert); stated here so a stale bundle fails at load instead of
+      # time (fixed at 1 by ov_genai_ext_convert); stated here so a stale bundle fails at load instead of
       # silently changing the memory profile. 1 keeps GPU memory at the minimum (~1.6 GB vs 11.3 GB
       # for the old one-shot T=8 graph) and is also marginally faster.
       tc_decoder_chunk_latent_frames: 1
