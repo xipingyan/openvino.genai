@@ -19,4 +19,9 @@ Pipeline properties (`GenericPipeline` constructor): `pipeline_config` (yaml nam
 `pipeline.yaml`), `cache_dir` (prefix for every module that declares a `cache_dir` param), `<module>.<param>`
 (overrides a module param). Other keys are rejected.
 
+Python sample: [samples/python/generic_pipeline.py](samples/python/generic_pipeline.py) (FlashVSR). It reads and writes
+video with OpenCV, like the other GenAI samples, so install the common sample requirements first:
+`pip install -r ../../samples/deployment-requirements.txt` (provides `opencv-python`; `numpy` comes with OpenVINO). No
+external `ffmpeg` is needed.
+
 Checks: `tools/check_purity.py`, `tools/pipeline_templates.py --check`.

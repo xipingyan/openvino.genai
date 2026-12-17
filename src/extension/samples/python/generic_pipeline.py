@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
-"""Runs a FlashVSR model directory through ov_genai.GenericPipeline. The input video is decoded with the external ffmpeg; the
-output video is written with OpenCV (MJPG in an AVI container, as in samples/python/video_generation/video_utils.py).
+"""Runs a FlashVSR model directory through ov_genai.GenericPipeline. The input video is decoded and the output video is
+written with OpenCV (MJPG in an AVI container, as in samples/python/video_generation/video_utils.py).
+
+Requires opencv-python and numpy: pip install -r <genai>/samples/deployment-requirements.txt
 
   generic_pipeline.py --models-path DIR --input in.mp4 --output out.avi --ov-extension libopenvino_runtime_extension.so \
       --genai-extension libopenvino_genai_extension.so [--device GPU] [--seed 0] [--max-frames 121] [--no-stream]
 """
 
 import argparse
-import subprocess
 import time
 
 import cv2
@@ -25,23 +26,23 @@ def import_genai():
     return ov_genai
 
 
-def probe(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,avg_frame_rate",
-         "-of", "csv=p=0", path], check=True, capture_output=True, text=True).stdout.strip().split(",")
-    num, den = out[2].split("/")
-    return int(out[0]), int(out[1]), float(num) / float(den)
-
-
 def decode(path, max_frames):
-    width, height, fps = probe(path)
-    # rawvideo's default sync duplicates / drops frames of variable frame rate videos; keep one frame per decoded frame.
-    cmd = ["ffmpeg", "-v", "error", "-i", path, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24"]
-    if max_frames:
-        cmd += ["-frames:v", str(max_frames)]
-    raw = subprocess.run(cmd + ["-"], check=True, capture_output=True).stdout
-    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width, 3)
-    return frames, fps
+    """Decodes every frame (no frame rate conversion) to a u8 [F, H, W, 3] RGB array; returns (frames, fps)."""
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open the video file: {path}")
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    frames = []
+    while not max_frames or len(frames) < max_frames:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        # OpenCV decodes to BGR; GenAI video inputs are RGB.
+        frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    cap.release()
+    if not frames:
+        raise RuntimeError(f"No frames decoded from {path}")
+    return np.stack(frames), fps
 
 
 class Encoder:

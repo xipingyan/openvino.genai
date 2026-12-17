@@ -21,11 +21,18 @@
 #include <unistd.h>
 #endif
 
+// Chrome-trace profiling is timestamped with the x86 TSC (__rdtsc). It is not supported on other architectures:
+// there PIPELINE_ENABLE_PROFILE is ignored with a warning (ITT profiling is unaffected).
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+#define PIPELINE_PROFILER_TSC_SUPPORTED 1
 #if defined(_WIN32) || defined(WIN32)
 #include <intrin.h>
 #pragma intrinsic(__rdtsc)
 #else
 #include <x86intrin.h>
+#endif
+#else
+#define PIPELINE_PROFILER_TSC_SUPPORTED 0
 #endif
 
 #ifdef ENABLE_PROFILING_ITT
@@ -34,6 +41,14 @@
 
 namespace ov {
 namespace pipeline {
+
+static inline uint64_t read_tsc() {
+#if PIPELINE_PROFILER_TSC_SUPPORTED
+    return __rdtsc();
+#else
+    return 0;
+#endif
+}
 
 // The profiler's switches were originally spelled ENABLE_PROFILE / ENABLE_PROFILE_MEM, without the
 // PIPELINE_ prefix every other knob in this project uses. They are now PIPELINE_ENABLE_PROFILE /
@@ -174,7 +189,7 @@ class RssSampler {
             }
             uint64_t rss_bytes = 0;
             if (read_rss_bytes(rss_bytes)) {
-                const uint64_t timestamp = __rdtsc();
+                const uint64_t timestamp = read_tsc();
                 observe(rss_bytes, timestamp);
                 if (!m_visible) {
                     switch_visible(timestamp, rss_bytes);
@@ -211,7 +226,7 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             uint64_t rss_bytes = 0;
             has_start = read_rss_bytes(rss_bytes);
-            profile->_ts1 = __rdtsc();
+            profile->_ts1 = read_tsc();
             if (has_start) {
                 observe(rss_bytes, profile->_ts1);
                 profile->_rss_start_bytes = rss_bytes;
@@ -231,7 +246,7 @@ public:
     bool finish(Profile* profile, uint64_t& rss_end_bytes, uint64_t& end_tsc) {
         std::lock_guard<std::mutex> lock(m_mutex);
         const bool has_end = read_rss_bytes(rss_end_bytes);
-        end_tsc = __rdtsc();
+        end_tsc = read_tsc();
         if (has_end) {
             observe(rss_end_bytes, end_tsc);
         }
@@ -274,9 +289,9 @@ static inline std::string get_thread_id() {
 }
 
 static uint64_t rdtsc_calibrate(int seconds = 1) {
-    uint64_t start_ticks = __rdtsc();
+    uint64_t start_ticks = read_tsc();
     std::this_thread::sleep_for(std::chrono::seconds(seconds));
-    return (__rdtsc() - start_ticks) / seconds;
+    return (read_tsc() - start_ticks) / seconds;
 }
 
 // Check if Chrome-trace profiling is enabled via the PIPELINE_ENABLE_PROFILE env var
@@ -286,7 +301,11 @@ static bool chrome_trace_enabled() {
     if (!checked) {
         const char* env = getenv_with_legacy_name("PIPELINE_ENABLE_PROFILE", "ENABLE_PROFILE");
         if (env && std::string(env) == "1") {
+#if PIPELINE_PROFILER_TSC_SUPPORTED
             active = true;
+#else
+            PIPELINE_WARN("PIPELINE_ENABLE_PROFILE is only supported on x86; chrome-trace profiling is disabled.");
+#endif
         }
         checked = true;
     }
@@ -308,7 +327,7 @@ public:
             auto tps = rdtsc_calibrate();
             tsc_ticks_per_second.compare_exchange_strong(expected, tps);
             PIPELINE_INFO("=== ProfilerManager: tsc_ticks_per_second = " + std::to_string(tsc_ticks_per_second.load()));
-            tsc_ticks_base.compare_exchange_strong(expected, __rdtsc());
+            tsc_ticks_base.compare_exchange_strong(expected, read_tsc());
             PIPELINE_INFO("=== ProfilerManager: tsc_ticks_base = " + std::to_string(tsc_ticks_base.load()));
         }
     }
@@ -456,10 +475,10 @@ Profile::Profile(const std::string& name, const std::vector<std::pair<std::strin
     if (chrome_trace_enabled() && g_rss_sampler.enabled()) {
         _has_rss_start = g_rss_sampler.add(this);
     } else {
-        _ts1 = __rdtsc();
+        _ts1 = read_tsc();
     }
 #else
-    _ts1 = __rdtsc();
+    _ts1 = read_tsc();
 #endif
 
 #ifdef ENABLE_PROFILING_ITT
@@ -502,7 +521,7 @@ Profile::~Profile() {
         uint64_t rss_end_bytes = 0;
         const bool has_rss_end = _has_rss_start && g_rss_sampler.finish(this, rss_end_bytes, itm.ts2);
         if (!_has_rss_start) {
-            itm.ts2 = __rdtsc();
+            itm.ts2 = read_tsc();
         }
         if (has_rss_end) {
             itm.has_rss = true;
@@ -511,7 +530,7 @@ Profile::~Profile() {
             itm.rss_peak_mb = static_cast<double>(_rss_peak_bytes) / 1000000.0;
         }
 #else
-        itm.ts2 = __rdtsc();
+        itm.ts2 = read_tsc();
 #endif
         itm.ts1 = _ts1;
         itm.name = _name;
