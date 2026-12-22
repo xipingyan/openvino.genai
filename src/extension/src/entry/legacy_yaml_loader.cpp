@@ -371,30 +371,37 @@ IntBuild python_build_int(const std::string& text, std::int64_t& out) {
         return apply(python_int_parse(body, 8, out), true);
     }
     if (body.find(':') != std::string::npos) {
-        // Sexagesimal, base 60. PyYAML prepends the scalar's sign to EVERY segment instead of negating the sum:
-        // '-1:30' -> int('-1') * 60 + int('-30') = -90 (and '-0:16.5' -> -16.5, not +16.5).
-        const char* const segment_sign = negative ? "-" : "";
-        std::int64_t total = 0;
+        // Sexagesimal, base 60. PyYAML applies the scalar's sign to the whole magnitude:
+        // '-1:30' -> -(1 * 60 + 30) = -90.
+        const std::uint64_t limit = negative
+                                        ? static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1u
+                                        : static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        std::uint64_t total = 0;
         std::size_t begin = 0;
         while (true) {
             const std::size_t end = body.find(':', begin);
             const std::string segment =
                 body.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
             std::int64_t value = 0;
-            const IntParse status = python_int_parse(segment_sign + segment, 10, value);
+            const IntParse status = python_int_parse(segment, 10, value);
             if (status != IntParse::Ok) {
-                return apply(status, false);  // each segment already carries the sign
+                return apply(status, false);
             }
-            if (total > (std::numeric_limits<std::int64_t>::max() - value) / 60) {
+            const auto mag = static_cast<std::uint64_t>(value);
+            if (mag > limit || total > (limit - mag) / 60u) {
                 return IntBuild::OutOfRange;
             }
-            total = total * 60 + value;
+            total = total * 60u + mag;
             if (end == std::string::npos) {
                 break;
             }
             begin = end + 1;
         }
-        out = total;
+        if (negative) {
+            out = total == limit ? std::numeric_limits<std::int64_t>::min() : -static_cast<std::int64_t>(total);
+        } else {
+            out = static_cast<std::int64_t>(total);
+        }
         return IntBuild::Ok;
     }
     // Decimal: the sign stays in the text, so the int64 range check sees int('-9223372036854775808') and accepts int64

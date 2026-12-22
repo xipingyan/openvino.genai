@@ -10,7 +10,6 @@
 #include <openvino/core/except.hpp>
 #include <openvino/opsets/opset13.hpp>
 #include <ov_ops/rotary_positional_embeddings.hpp>
-#include <ov_ops/vl_sdpa.hpp>
 #include <vector>
 
 namespace ov {
@@ -220,24 +219,6 @@ Tensor pad_to_head_dim(const Tensor& x, int32_t head_dim, int32_t target_head_di
     auto zero = Tensor(const_scalar(ctx, 0.0f), ctx).to(x.dtype());
     auto pad_tensor = shape::broadcast_to(zero, pad_shape);
     return concat({x, pad_tensor}, 3);
-}
-
-Tensor vlsdpa(const Tensor& q,
-              const Tensor& k,
-              const Tensor& v,
-              const Tensor& cu_seq_lens,
-              const std::vector<int64_t>& order_q,
-              const std::vector<int64_t>& order_k,
-              const std::vector<int64_t>& order_v,
-              const std::vector<int64_t>& order_out) {
-    auto* ctx = q.context();
-    auto vlsdpa_node = std::make_shared<ov::op::internal::VLSDPA>(
-        ov::OutputVector{q.output(), k.output(), v.output(), cu_seq_lens.output()},
-        order_q,
-        order_k,
-        order_v,
-        order_out);
-    return Tensor(vlsdpa_node, ctx);
 }
 
 Tensor slice_to_head_dim(const Tensor& x, int32_t head_dim, int32_t target_head_dim) {

@@ -8,7 +8,6 @@
 
 #include <cstdint>
 #include <utility>
-#include <vector>
 
 namespace ov {
 namespace pipeline {
@@ -49,14 +48,6 @@ Tensor build_kv_causal_mask_with_attention_from_q_len(const Tensor& q_len, const
 // Helpers for handling qk_head_dim != v_head_dim in SDPA.
 Tensor pad_to_head_dim(const Tensor& x, int32_t head_dim, int32_t target_head_dim);
 Tensor slice_to_head_dim(const Tensor& x, int32_t head_dim, int32_t target_head_dim);
-OV_PIPELINE_MODELING_API Tensor vlsdpa(const Tensor& q,
-                                       const Tensor& k,
-                                       const Tensor& v,
-                                       const Tensor& cu_seq_lens,
-                                       const std::vector<int64_t>& order_q = {},
-                                       const std::vector<int64_t>& order_k = {},
-                                       const std::vector<int64_t>& order_v = {},
-                                       const std::vector<int64_t>& order_out = {});
 OV_PIPELINE_MODELING_API Tensor sdpa(const Tensor& q,
                                      const Tensor& k,
                                      const Tensor& v,

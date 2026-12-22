@@ -79,6 +79,15 @@ target_compile_definitions(ov_genai_config_tests PRIVATE
 add_test(NAME ov_genai_config_tests COMMAND ov_genai_config_tests)
 set_tests_properties(ov_genai_config_tests PROPERTIES LABELS "OV_EXT")
 
+# Path security of the shared model path resolver (GA-8): model assets stay inside the model directory, absolute and ".."
+# escaping values fail fast, media paths keep the legacy ladder. No model data, no device.
+add_executable(ov_genai_model_path_security_tests entry/model_path_security_tests.cpp)
+target_link_libraries(ov_genai_model_path_security_tests PRIVATE openvino_genai_extension_engine gtest_main)
+set_target_properties(ov_genai_model_path_security_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+add_test(NAME ov_genai_model_path_security_tests COMMAND ov_genai_model_path_security_tests)
+set_tests_properties(ov_genai_model_path_security_tests PROPERTIES LABELS "OV_EXT")
+
 # FlashVSR runtime library tests (CPU only, no model data).
 if(TARGET openvino_genai_flashvsr_runtime)
     add_executable(ov_genai_flashvsr_runtime_tests

@@ -52,6 +52,11 @@ include(cmake/converter.cmake)
 include(cmake/families.cmake)
 include(cmake/flashvsr_runtime.cmake)
 
+# The extension always links the OpenVINO runtime extension: its ve1 ops and the runtime extension showing up in
+# DT_NEEDED are what makes the host register the same library instance with its ov::Core, independently of whether the
+# optional model converter is built. Installed next to OpenVINOConfig.cmake (same runtime/cmake directory).
+find_package(OpenVINORuntimeExtension REQUIRED HINTS "${OpenVINO_DIR}")
+
 # Capability layer: module types whose model dependent part families plug in (see AGENTS.md).
 set(GENAI_EXT_CAPABILITY_SOURCES
     src/capabilities/capability.cpp
@@ -84,13 +89,25 @@ add_library(openvino_genai_extension SHARED
     ${GENAI_EXT_ENTRY_LEGACY_YAML_SOURCES}
     ${GENAI_EXT_FAMILY_SOURCES})
 target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
-if(GENAI_EXT_WITH_CONVERTER)
-    target_include_directories(openvino_genai_extension SYSTEM PRIVATE ${GENAI_EXT_CONVERTER_INCLUDE_DIRS})
-    # ve1 op classes (developer API): linked directly (DT_NEEDED) and declared in the manifest so the host registers the
-    # same library instance with its ov::Core. BUILD_RPATH covers the build tree, INSTALL_RPATH the installed layout.
+# ve1 op classes (developer API): always linked and declared in the manifest so the host registers the same library
+# instance with its ov::Core, whether or not the converter is built. BUILD_RPATH covers the build tree, INSTALL_RPATH
+# the installed layout. On ELF linkers the default --as-needed drops a library that no object refers to: with
+# GENAI_EXT_WITH_CONVERTER=OFF nothing references a ve1 symbol any more, so the library would vanish from DT_NEEDED and
+# the manifest would announce a library the host cannot see. The --no-as-needed group pins it.
+# The flags are raw driver options ('-Wl,'), not 'LINKER:' items: target_link_libraries() has no LINKER: prefix (CMake
+# would emit '-lLINKER:--no-as-needed'), and order matters -- they must bracket the library on the link line.
+if(LINUX)
+    target_link_libraries(openvino_genai_extension PRIVATE
+        "-Wl,--no-as-needed" openvino::runtime::extension "-Wl,--as-needed")
+else()
     target_link_libraries(openvino_genai_extension PRIVATE openvino::runtime::extension)
-    target_compile_definitions(openvino_genai_extension PRIVATE
-        GENAI_EXT_RUNTIME_EXTENSION_SONAME="$<TARGET_SONAME_FILE_NAME:openvino::runtime::extension>")
+endif()
+target_compile_definitions(openvino_genai_extension PRIVATE
+    GENAI_EXT_RUNTIME_EXTENSION_SONAME="$<TARGET_SONAME_FILE_NAME:openvino::runtime::extension>")
+if(GENAI_EXT_WITH_CONVERTER)
+    # The converter graph builders include the developer-only ov_ops/* headers through openvino::core::dev (see
+    # cmake/converter.cmake); the runtime half of the library never sees them.
+    target_link_libraries(openvino_genai_extension PRIVATE openvino::core::dev)
 endif()
 target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_capabilities
                       openvino_genai_extension_engine)

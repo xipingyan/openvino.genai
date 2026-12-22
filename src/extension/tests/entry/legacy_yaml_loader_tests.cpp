@@ -524,6 +524,64 @@ TEST(LegacyYamlLoader, IntegersBeyondInt64KeepTheirExactText) {
     EXPECT_EQ(ast.at("neg").get<std::string>(), "-9223372036854775809");
 }
 
+/// The int64 boundary from the negative side. int64 min has no positive counterpart, so a parser that strips the sign
+/// and compares the magnitude against INT64_MAX rejects -9223372036854775808 as out of range (or, worse, overflows
+/// when negating). Both boundary values are integers; one step past each end stays its exact text.
+TEST(LegacyYamlLoader, NegativeInt64BoundaryIsExact) {
+    const auto ast = ov::pipeline::ext::parse_legacy_yaml(
+        "min: -9223372036854775808\nmax: 9223372036854775807\nbelow_min: -9223372036854775809\n"
+        "just_inside: -9223372036854775807\n",
+        "int64.yaml");
+    EXPECT_TRUE(ast.at("min").is_number_integer()) << ast.at("min").dump();
+    EXPECT_EQ(ast.at("min").get<std::int64_t>(), std::numeric_limits<std::int64_t>::min());
+    EXPECT_EQ(ast.at("max").get<std::int64_t>(), std::numeric_limits<std::int64_t>::max());
+    EXPECT_TRUE(ast.at("just_inside").is_number_integer());
+    EXPECT_EQ(ast.at("just_inside").get<std::int64_t>(), std::numeric_limits<std::int64_t>::min() + 1);
+    ASSERT_TRUE(ast.at("below_min").is_string()) << ast.at("below_min").dump();
+    EXPECT_EQ(ast.at("below_min").get<std::string>(), "-9223372036854775809");
+}
+
+/// A sexagesimal literal is folded segment by segment (`total * 60 + segment`), so its magnitude grows ~6 digits per
+/// segment and overflows int64 long before the text looks unusual. Each step must be range-checked: an unchecked
+/// `total * 60` wraps silently, turning an enormous value into an arbitrary integer that reaches a typed reader as a
+/// plausible number. Beyond int64 the scalar keeps its exact text, like every other out-of-range integer here.
+TEST(LegacyYamlLoader, SexagesimalBeyondInt64KeepsItsExactText) {
+    // "1:0:0:...:0" -- the leading 1 followed by `segments - 1` zero segments.
+    const auto sexagesimal = [](int segments) {
+        std::string text = "1";
+        for (int i = 1; i < segments; ++i) {
+            text += ":0";
+        }
+        return text;
+    };
+    // 1:0 x11 == 60^10 == 604661760000000000 (< 2^63-1): still an integer, and still exact.
+    const std::string in_range = sexagesimal(11);
+    // One more segment multiplies the previous value by 60: 36279705600000000000, which no longer fits int64.
+    const std::string overflowing = sexagesimal(12);
+    const std::string negative_overflowing = "-" + overflowing;
+
+    const auto ast = ov::pipeline::ext::parse_legacy_yaml(
+        "ok: " + in_range + "\nover: " + overflowing + "\nneg_over: " + negative_overflowing + "\n",
+        "sexagesimal.yaml");
+
+    ASSERT_TRUE(ast.at("ok").is_number_integer()) << ast.at("ok").dump();
+    EXPECT_EQ(ast.at("ok").get<std::int64_t>(), 604661760000000000LL);
+
+    ASSERT_TRUE(ast.at("over").is_string()) << ast.at("over").dump();
+    EXPECT_EQ(ast.at("over").get<std::string>(), overflowing);
+    ASSERT_TRUE(ast.at("neg_over").is_string()) << ast.at("neg_over").dump();
+    EXPECT_EQ(ast.at("neg_over").get<std::string>(), negative_overflowing);
+}
+
+/// The negative sexagesimal boundary: the sign applies to the whole folded magnitude, and the negative side has one more
+/// value available than the positive one, so this is the case a magnitude-only limit gets wrong.
+TEST(LegacyYamlLoader, SexagesimalNegativeBoundary) {
+    const auto ast = ov::pipeline::ext::parse_legacy_yaml("neg: -1:0\nplain: 1:30\n", "sexagesimal_sign.yaml");
+    ASSERT_TRUE(ast.at("neg").is_number_integer());
+    EXPECT_EQ(ast.at("neg").get<std::int64_t>(), -60);
+    EXPECT_EQ(ast.at("plain").get<std::int64_t>(), 90);
+}
+
 /// The two ways a radix prefix can end: '0b' is a plain string for PyYAML (the int resolver needs at least one
 /// [0-1_]), while '0b_' resolves to int and then int('', 2) raises -- both front-ends must react the same way instead of
 /// turning the scalar into a different value.

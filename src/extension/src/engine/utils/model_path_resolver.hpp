@@ -1,8 +1,8 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Unified resolution of path-like module parameters: model assets may be
-// relocated by PIPELINE_MODEL_ROOT; user media keeps the YAML/CWD fallback only.
+// Unified resolution of path-like module parameters: model assets stay strictly inside the
+// model directory; user media keeps the YAML/CWD fallback.
 //
 // Modules historically used four different ad-hoc patterns to read the same kind of
 // parameter (params.find() + PIPELINE_ERR, params.find() + OPENVINO_ASSERT, params.at(),
@@ -22,50 +22,31 @@
 
 namespace ov::pipeline::utils {
 
-/// Name of the environment variable that overrides where models are looked up.
-constexpr const char* MODEL_ROOT_ENV_VAR = "PIPELINE_MODEL_ROOT";
-
-/// @brief Resolves a required path-like module parameter to an existing filesystem path.
+/// @brief Resolves a required model asset parameter inside the model directory.
 ///
-/// Let @c R be the directory named by @c $PIPELINE_MODEL_ROOT (when set and non-empty),
-/// @c C be @c desc.config_root_path (the directory holding the pipeline YAML) and @c N the
-/// configured value after normalization. Candidates are tried in this order and the first
-/// existing one wins:
+/// Let @c C be @c desc.config_root_path (the model directory holding the pipeline config) and
+/// @c N the configured value after normalization. @c N must be relative and must stay inside
+/// @c C: an absolute value is rejected, and a value whose @c lexically_normal() form escapes
+/// @c C with @c ".." is rejected. Both checks are purely lexical, so they are enforced before
+/// any filesystem access. The only candidate is @c C/N, which must exist.
 ///
-///   1. @c R/N -- only when @c $PIPELINE_MODEL_ROOT is set; any root in @c N is stripped
-///                first, so a value authored elsewhere is re-anchored under @c R;
-///   2. @c N   -- the value exactly as configured; a relative value follows the process
-///                working directory (legacy behaviour);
-///   3. @c C/N -- relative to the config directory, only when @c N is not rooted
-///                (legacy @c get_full_path()).
+/// There is no process-working-directory fallback and no environment override: resolution of a
+/// model asset must not depend on where the process was started or on ambient variables.
 ///
-/// Every candidate keeps the configured directory structure intact -- the resolver never
-/// falls back to matching on the file name alone, so two parameters can never silently
-/// collapse onto the same file. When nothing matches, resolution fails and the exception
-/// lists every path that was tried.
-///
-/// A *validly set* @c $PIPELINE_MODEL_ROOT only *prepends* candidate 1, so it can never
-/// invalidate a configuration that already resolved without it. An *invalid* one -- set but not
-/// naming an existing directory -- is a hard error for every module: it is rejected before any
-/// candidate is tried, including for a module whose own path never needed the root.
-///
-/// Every candidate is reported through PIPELINE_DEBUG. Candidates 1 and 3 additionally emit a
-/// PIPELINE_INFO line naming the rule that was applied. Candidate 2 does not, so a relative
-/// value matched against the process working directory is visible at PIPELINE_DEBUG only.
+/// The candidate is reported through PIPELINE_DEBUG and PIPELINE_INFO (naming the "config
+/// directory" rule).
 ///
 /// @param desc        Module descriptor supplying @c params and @c config_root_path.
 /// @param param_name  Parameter to look up, e.g. "model_path" or "decode_model_path".
-/// @return An existing path (file or directory).
-/// @throws PipelineException if the parameter is missing/empty, if @c $PIPELINE_MODEL_ROOT is
-///         set to something that is not an existing directory, or if no candidate exists (the
-///         message lists every attempted path).
+/// @return An existing path (file or directory) inside @c desc.config_root_path.
+/// @throws PipelineException if the parameter is missing/empty, if it is absolute, if it escapes
+///         the model directory, or if @c C/N does not exist.
 std::filesystem::path resolve_model_path(const IBaseModuleDesc& desc, const std::string& param_name);
 
-/// @brief Resolves a required user-media file or directory without model-root relocation.
+/// @brief Resolves a required user-media file or directory without path confinement.
 ///
 /// An existing absolute path is used as is. For a relative path, the pipeline YAML
 /// directory takes precedence, then the process working directory.
-/// $PIPELINE_MODEL_ROOT is never read, even when it points to an invalid directory.
 /// @throws PipelineException when the parameter is absent/empty or neither candidate exists.
 std::filesystem::path resolve_media_path(const IBaseModuleDesc& desc, const std::string& param_name);
 

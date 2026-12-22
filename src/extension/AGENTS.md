@@ -67,7 +67,8 @@ none yet.
    `ov::AnyMap export_model_<name>(ov::Core& core, const ov::AnyMap& request)` (see `families/flashvsr/convert/export_model.cpp`;
    `core` is the host Core with the loaded OpenVINO runtime extensions) and
    lists its sources in `family.cmake` inside `if(GENAI_EXT_WITH_CONVERTER)`: the converter needs OpenVINO developer headers
-   (`-DGENAI_EXT_OV_SOURCE_DIR=<OpenVINO source tree>`, see `cmake/converter.cmake`); without them it is not built and the
+   (`OpenVINODeveloperPackage`, i.e. the `openvino::core::dev` target found next to `OpenVINOConfig.cmake`, see
+   `cmake/converter.cmake`); without them it is not built and the
    extension does not declare `ModelExporter`. Graph builders share the runtime headers of the family (constants, IO names)
    instead of redefining them. `genai-cli export --extension <lib>` calls it in process for that `model_type` (SPI
    `ModelExporter`): it validates the genai-cli options before reading a weight (`dry_run` only validates), converts the
