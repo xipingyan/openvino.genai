@@ -22,9 +22,11 @@ is the extension library `libopenvino_genai_extension.so`, its engine, families 
 
 ## Layout
 
-- `src/engine`, `src/modules/common`: YAML pipeline engine (ported from openvino.pipeline.mx) and task independent modules.
-- `src/capabilities/<category>/<capability>`: module types (YAML `type`) whose lifecycle, port contract and spec composition
-  are owned by core. Models plug in; see below. Core maintained, changes are separate commits.
+- `src/engine`, `src/modules/common`: JSON pipeline engine (with an optional isolated legacy YAML front-end, built only
+  with `GENAI_EXT_WITH_LEGACY_YAML=ON`) and task independent modules. Ported from an internal reference engine; the port
+  itself is history, not a dependency: nothing here needs the upstream repository.
+- `src/capabilities/<category>/<capability>`: module types (the JSON `type` field) whose lifecycle, port contract and spec
+  composition are owned by core. Models plug in; see below. Core maintained, changes are separate commits.
 - `src/entry`: handshake entry point, `ComposablePipelineProvider`, `PipelineRunner`.
 - `src/families/<name>`: model families, owned by the model team. `families.yaml` -> `cmake/families.cmake` generates
   `register_families.cpp`. A family holds `strategies/<capability>/` (its implementations of capabilities), `modules/` (module
@@ -51,6 +53,29 @@ Promote to a capability only when a second family needs the same contract (rule 
 differ from every other model's beyond additions is not a specialization: keep it private under its own type name.
 Tasks (shared pipeline templates) and components (shared algorithms) get their own directories on the same rule; there are
 none yet.
+
+### Registered POC exceptions (current state)
+
+The capability layer holds exactly three capabilities today. They are registered as **POC exceptions**: each was promoted
+ahead of the rule of two, because splitting the FlashVSR pipeline into plugin strategies was the way to prove the
+capability/strategy split itself, so the contract of the shared module had to exist before a second model asked for it.
+
+| Capability | Directory | Why it is an exception | Common to every model it serves |
+| --- | --- | --- | --- |
+| `VAEDecoderModule` | `src/capabilities/generation/vae_decoder/` | First capability written, to carry the streaming/`end()` lifecycle that no family-private module could express | latents in, u8 `[1, 3, F, H, W]` frames out, optional `video_streamer` sink |
+| `VideoPreprocessModule` | `src/capabilities/preprocess/video_preprocess/` | Needed a spec the descriptor could be validated against while the JSON engine was being ported | source frames in, padded/resized frames + `video_geometry` out |
+| `DenoiserLoopModule` | `src/capabilities/generation/denoiser_loop/` | Same reason; it also proved loop-carried ports (`cur_process_idx`, `has_next`) compose with capabilities | chunk index in, latents + loop controls out |
+
+Conditions attached to the exception (all three must hold, otherwise the capability is demoted back to a family-private
+module or fixed before merge):
+
+1. The exception is temporary by construction: a capability is reviewed as such only while it has one family.
+2. **Promotion rule stays unchanged for every new capability**: a new capability is adopted only when a second production
+   family needs the same contract. A second family for an existing exception is what retires the exemption for it — the
+   common spec and strategy hooks are then reviewed against both models, not just the first.
+3. A capability never names a model (G15). Whatever only one model needs stays in that family's `extend_spec` or in a
+   family-private module. The three rows above are single-family today, which is exactly why they are listed here rather
+   than treated as settled API.
 
 ## Adding a family
 

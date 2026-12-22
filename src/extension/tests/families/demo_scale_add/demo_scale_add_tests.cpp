@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -16,6 +18,7 @@
 
 #include "openvino/genai/dev/extensions.hpp"
 #include "openvino/genai/dev/generic_pipeline.hpp"
+#include "openvino/genai/extension_sdk/extension_sdk.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace {
@@ -58,6 +61,30 @@ std::string error_of(F&& f) {
         return e.what();
     }
     return {};
+}
+
+// The entry point of the real library, resolved directly so that the handshake cases below can drive it with an exact
+// host / manifest (the host layer does the same through dlsym in extension_registry.cpp).
+ov_genai_query_extension_fn real_entry_point() {
+    static void* const library = ::dlopen(GENAI_EXT_LIBRARY, RTLD_NOW | RTLD_LOCAL);
+    if (library == nullptr) {
+        return nullptr;
+    }
+    // Never dlclose(): the manifest strings are static data of the library and stay valid for the process lifetime.
+    return reinterpret_cast<ov_genai_query_extension_fn>(::dlsym(library, OV_GENAI_EXTENSION_ENTRY_NAME));
+}
+
+// A host that satisfies the handshake except for the fields a case overwrites. The stale services pointer is never
+// dereferenced: every case below is rejected before `GenAIExtensionModule` is constructed from it.
+OvGenaiExtensionHostInfo make_host() {
+    OvGenaiExtensionHostInfo host{};
+    host.struct_size = sizeof(host);
+    host.spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR;
+    host.spi_minor = OV_GENAI_EXTENSION_SDK_SPI_MINOR;
+    host.abi_tag = ov::genai::extension_sdk::abi_tag();
+    host.genai_version = "0";
+    host.services = reinterpret_cast<ov::genai::extension_sdk::IHostServices*>(&host);
+    return host;
 }
 
 class DemoScaleAddTest : public ::testing::Test {
@@ -122,6 +149,127 @@ TEST_F(DemoScaleAddTest, ModuleParamOverrideAndConfigVariant) {
 
 TEST_F(DemoScaleAddTest, CacheDirShorthandIsAccepted) {
     EXPECT_NO_THROW(ov::genai::dev::GenericPipeline(make_model_dir("cachedir"), "CPU", {{"cache_dir", "./c"}}));
+}
+
+// A selected config that names another task is rejected instead of run under this task's contract.
+TEST_F(DemoScaleAddTest, ConfigVariantDeclaringAnotherTaskIsRejected) {
+    const std::string json = R"({
+      "task": "other",
+      "global_context": {"model_type": "demo"},
+      "pipeline_modules": {
+        "pipeline_params": {"type": "ParameterModule", "outputs": [{"name": "x", "type": "OVTensor"}]},
+        "scale_add": {"type": "ScaleAddModule", "device": "${device}",
+          "inputs": [{"name": "x", "type": "OVTensor", "source": "pipeline_params.x"}],
+          "outputs": [{"name": "y", "type": "OVTensor"}],
+          "params": {"scale": 2.0, "bias": 1.0}},
+        "pipeline_result": {"type": "ResultModule",
+          "inputs": [{"name": "y", "type": "OVTensor", "source": "scale_add.y"}]}
+      }
+    })";
+    auto dir = make_model_dir("other_task_variant");
+    std::ofstream(dir / "openvino_genai_pipeline.other.json", std::ios::trunc) << json;
+    auto msg = error_of([&] {
+        ov::genai::dev::GenericPipeline(dir, "CPU", {{"pipeline_config", "openvino_genai_pipeline.other.json"}});
+    });
+    EXPECT_NE(msg.find("declares task"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("'other'"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("'demo_scale_add'"), std::string::npos) << msg;
+}
+
+// A canonical int64 request value is range checked against the int32 an Int port carries, not silently narrowed. The
+// model feeds the demos's ParameterModule (an OVTensor port), so the file declares an Int parameter port of its own.
+TEST_F(DemoScaleAddTest, OutOfRangeIntInputIsRejected) {
+    const std::string json = R"({
+      "task": "demo_scale_add",
+      "global_context": {"model_type": "demo"},
+      "pipeline_modules": {
+        "pipeline_params": {"type": "ParameterModule", "outputs": [{"name": "x", "type": "OVTensor"}]},
+        "steps_param": {"type": "ParameterModule", "outputs": [{"name": "steps", "type": "Int"}]},
+        "scale_add": {"type": "ScaleAddModule", "device": "${device}",
+          "inputs": [{"name": "x", "type": "OVTensor", "source": "pipeline_params.x"}],
+          "outputs": [{"name": "y", "type": "OVTensor"}],
+          "params": {"scale": 2.0, "bias": 1.0}},
+        "result_x": {"type": "ResultModule",
+          "inputs": [{"name": "y", "type": "OVTensor", "source": "scale_add.y"}]},
+        "result_steps": {"type": "ResultModule",
+          "inputs": [{"name": "steps", "type": "Int", "source": "steps_param.steps"}]}
+      }
+    })";
+    ov::genai::dev::GenericPipeline pipe(make_model_dir("int_range", json), "CPU");
+    auto msg = error_of([&] {
+        pipe.generate(ov::AnyMap{{"x", make_tensor({1.f})}, {"steps", int64_t{1} << 31}});
+    });
+    EXPECT_NE(msg.find("does not fit the Int"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("'steps'"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("2147483648"), std::string::npos) << msg;
+    // an in-range value reaches the module as an int32
+    auto out = pipe.generate(ov::AnyMap{{"x", make_tensor({1.f})}, {"steps", int64_t{7}}});
+    EXPECT_EQ(out.at("steps").as<int>(), 7);
+    EXPECT_FLOAT_EQ(out.at("y").as<ov::Tensor>().data<float>()[0], 3.f);
+}
+
+// GA-12: the handshake itself. An incompatible host gets UNSUPPORTED and no module, and a caller whose manifest capacity
+// is a SPI 1.0 manifest (72 bytes) is served without anything being written past that capacity.
+TEST_F(DemoScaleAddTest, QueryExtensionHandshakeIsCapacityAware) {
+    const auto entry = real_entry_point();
+    ASSERT_NE(entry, nullptr) << GENAI_EXT_LIBRARY;
+
+    // other SPI major
+    auto host = make_host();
+    host.spi_major = 99;
+    OvGenaiExtensionManifest manifest{};
+    manifest.struct_size = sizeof(manifest);
+    EXPECT_EQ(entry(&host, &manifest), OV_GENAI_EXT_ERR_UNSUPPORTED);
+    EXPECT_EQ(manifest.module, nullptr);
+
+    // host older than the extension's SPI minor
+    host = make_host();
+    host.spi_minor = OV_GENAI_EXTENSION_SDK_SPI_MINOR - 1;  // the extension minor is 0: any older host is impossible
+    if (host.spi_minor < OV_GENAI_EXTENSION_SDK_SPI_MINOR) {
+        EXPECT_EQ(entry(&host, &manifest), OV_GENAI_EXT_ERR_UNSUPPORTED);
+        EXPECT_EQ(manifest.module, nullptr);
+    }
+
+    // another compile configuration
+    host = make_host();
+    host.abi_tag = "openvino_genai:1.0:linux:x86_64:not-this-build";
+    manifest = OvGenaiExtensionManifest{};
+    manifest.struct_size = sizeof(manifest);
+    EXPECT_EQ(entry(&host, &manifest), OV_GENAI_EXT_ERR_UNSUPPORTED);
+    EXPECT_EQ(manifest.module, nullptr);
+
+    // A manifest capacity that stops before the appended field: the call succeeds, nothing past the capacity is written.
+    constexpr std::size_t kCapacity = OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET;
+    static_assert(offsetof(OvGenaiExtensionManifest, runtime_extension_target_version) == kCapacity,
+                  "the sentinel below assumes the appended field is the last one");
+    std::vector<unsigned char> storage(kCapacity + sizeof(void*), 0xA5);
+    auto* small = reinterpret_cast<OvGenaiExtensionManifest*>(storage.data());
+    small->struct_size = static_cast<uint32_t>(kCapacity);
+    host = make_host();
+    EXPECT_EQ(entry(&host, small), OV_GENAI_EXT_OK);
+    EXPECT_EQ(small->struct_size, static_cast<uint32_t>(kCapacity));
+    EXPECT_STREQ(small->name, "openvino_genai_extension");
+    ASSERT_NE(small->module, nullptr);
+    ASSERT_NE(small->destroy, nullptr);
+    small->destroy(small->module);
+    for (std::size_t i = kCapacity; i < storage.size(); ++i) {
+        ASSERT_EQ(storage[i], 0xA5) << "byte " << i << " was written past the " << kCapacity << " byte manifest";
+    }
+}
+
+// A caller that provides no room for a manifest at all is rejected instead of being written through.
+TEST_F(DemoScaleAddTest, QueryExtensionRejectsATooSmallManifest) {
+    const auto entry = real_entry_point();
+    ASSERT_NE(entry, nullptr) << GENAI_EXT_LIBRARY;
+    std::vector<unsigned char> storage(OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET + sizeof(void*), 0xA5);
+    auto* thin = reinterpret_cast<OvGenaiExtensionManifest*>(storage.data());
+    thin->struct_size = 4;
+    auto host = make_host();
+    EXPECT_EQ(entry(&host, thin), OV_GENAI_EXT_ERR_BAD_ARGS);
+    // a rejected call writes nothing past the `struct_size` the caller provided
+    for (std::size_t i = sizeof(uint32_t); i < storage.size(); ++i) {
+        ASSERT_EQ(storage[i], 0xA5) << "byte " << i << " was written beyond the reported capacity";
+    }
 }
 
 TEST_F(DemoScaleAddTest, UnknownPropertiesAreRejected) {

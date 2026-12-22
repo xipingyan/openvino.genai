@@ -403,7 +403,7 @@ ChunkGeometry resolve_chunk_geometry(const FlashvsrStreamingRequests& reqs,
     // graph builders use as well, and the `noise`/`x` latent spatial extent (`H/8`,`W/8`) is
     // re-derived here. There is no
     // `FlashvsrConfig` here (unlike `validate_flashvsr_legal_shape`'s call sites in
-    // the `ovmx_model_convert` flashvsr exporter/graph builders), so D1's `size_multiple=128` rule is re-asserted
+    // the FlashVSR exporter/graph builders), so D1's `size_multiple=128` rule is re-asserted
     // directly (matching `kSizeMultiple` in `modeling_flashvsr_legal_shape.cpp`) rather than default-constructing an
     // empty `FlashvsrConfig` just to satisfy that function's `window_attention.win`/`dit.patch_size` checks.
     ChunkGeometry g;

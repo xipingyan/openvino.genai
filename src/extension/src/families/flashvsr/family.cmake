@@ -23,10 +23,14 @@ set(GENAI_EXT_FLASHVSR_MODULE_SOURCES
     "${GENAI_EXT_ROOT}/src/families/flashvsr/strategies/vae_decoder/flashvsr_vae_decoder.cpp"
     "${GENAI_EXT_ROOT}/src/families/flashvsr/strategies/video_preprocess/flashvsr_video_preprocess.cpp")
 
+# The runtime sources become part of openvino_genai_extension, so the extension-owned copies are the ones it links; the
+# temporary openvino_genai_flashvsr_runtime archive serves the runtime tests. GENAI_EXT_MODELING_SDK_SOURCES is NOT listed
+# here: it is compiled once, by the openvino_genai_modeling_sdk object library (cmake/flashvsr_runtime.cmake), and every
+# target that needs it links that library (see GENAI_EXT_FAMILY_TARGET_LIBS).
 list(APPEND GENAI_EXT_FAMILY_SOURCES
     ${GENAI_EXT_FLASHVSR_RUNTIME_SOURCES}
-    ${GENAI_EXT_MODELING_SDK_SOURCES}
     ${GENAI_EXT_FLASHVSR_MODULE_SOURCES})
+list(APPEND GENAI_EXT_FAMILY_TARGET_LIBS openvino_genai_modeling_sdk)
 # The converter (genai-cli export) is built only with GENAI_EXT_WITH_CONVERTER: without it the extension does not declare
 # the ModelExporter capability (G16).
 if(GENAI_EXT_WITH_CONVERTER)

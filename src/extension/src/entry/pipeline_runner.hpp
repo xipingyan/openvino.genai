@@ -19,10 +19,12 @@ namespace genai {
 namespace pipeline {
 namespace ext {
 
-/// Builds a YAML pipeline from a model directory and serves it as an IGenericRunner.
+/// Builds a JSON pipeline from a model directory and serves it as an IGenericRunner. `task` is the task the host routed
+/// the request on; an explicitly selected `pipeline_config` file must declare the same task (GA-14).
 class PipelineRunner final : public extension_sdk::IGenericRunner {
 public:
     PipelineRunner(const std::filesystem::path& models_path,
+                   const std::string& task,
                    const std::string& device,
                    const ov::AnyMap& properties,
                    extension_sdk::IHostServices& host,

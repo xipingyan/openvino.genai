@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 // Single source of truth for the FlashVSR IR bundle's file stems and generated metadata
-// filenames. The exporter (the `ovmx_model_convert` flashvsr exporter)
+// filenames. The FlashVSR exporter (families/flashvsr/convert/)
 // and the runtime consumers (`FlashvsrDenoiser`,
 // `FlashvsrTcDecoder`) reference THIS header, so a stem can never drift between producer and
 // consumer.

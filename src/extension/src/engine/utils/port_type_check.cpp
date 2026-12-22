@@ -69,7 +69,7 @@ const std::type_info* runtime_type_of(DataType type) {
         case DataType::TbbConcurrentBoundedQueuePtr:
             return &typeid(std::shared_ptr<tbb::concurrent_bounded_queue<ov::Any>>);
         case DataType::AudioStreamerVariantPtr:
-            return &typeid(std::shared_ptr<ov::genai::AudioStreamerVariant>);
+            return &typeid(std::shared_ptr<ov::pipeline::AudioStreamerVariant>);
         case DataType::StreamerVariantPtr:
             return &typeid(std::shared_ptr<ov::genai::StreamerVariant>);
         case DataType::ChatHistory:
@@ -81,7 +81,7 @@ const std::type_info* runtime_type_of(DataType type) {
         case DataType::TensorSinkPtr:
             return &typeid(std::shared_ptr<ITensorSink>);
         case DataType::VideoStreamerVariantPtr:
-            return &typeid(std::shared_ptr<ov::genai::VideoStreamerVariant>);
+            return &typeid(std::shared_ptr<ov::pipeline::VideoStreamerVariant>);
         // Unchecked on purpose: ov::RemoteTensor is a base class and ov::Any stores
         // the concrete derived plugin tensor, so typeid equality would reject valid
         // values. Unknown means "the YAML did not declare a type".

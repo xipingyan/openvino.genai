@@ -91,13 +91,12 @@ std::vector<PipelineQueuePtr> output_queues(const IBaseModule& mod) {
     return queues;
 }
 
-/// Debugging aid: persist every tensor-valued port of a module that just finished running to
-/// PIPELINE_DUMP_DIR as "<module name>.<input|output>.<port name>.dat", so the module can be
-/// replayed in isolation from a single-module pipeline config (the sample loader recognises the
-/// file format). The direction tag keeps an output port from overwriting a same-named input.
-/// Inputs are read after the run because that is when they still hold exactly the values run()
-/// consumed (prepare_inputs() populates them inside run_with_context()).
-/// No-op unless PIPELINE_DUMP_DIR is set.
+/// Debugging aid: persist every tensor-valued port of a module that just finished running into the
+/// directory given to tensor_dump::configure() as "<module name>.<input|output>.<port name>.dat", so the
+/// module can be replayed in isolation from a single-module pipeline config. The direction tag keeps an
+/// output port from overwriting a same-named input. Inputs are read after the run because that is when
+/// they still hold exactly the values run() consumed (prepare_inputs() populates them inside
+/// run_with_context()). No-op unless dumping was explicitly configured.
 ///
 /// Boundary modules (ParameterModule / ResultModule) are skipped: they only forward the
 /// request inputs and the pipeline results verbatim, so every port they own is already

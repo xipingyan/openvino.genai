@@ -104,7 +104,7 @@ std::optional<int64_t> dit_model_kv_num_slots(const ov::Model& dit_model) {
 
 // Reads the bundle's own `window_attention` block out of `<bundle_dir>/config.json` -- the single
 // source of truth for `sparse_ratio`/`local_range`/`kv_ratio`. That file is not a second copy of
-// those values: the `ovmx_model_convert` flashvsr exporter generates it from its built-in constants
+// those values: the FlashVSR exporter generates it from its built-in constants
 // (the checkpoint's own config.json is only a `{"model_type": "flashvsr"}` stub), builds `dit.xml` from
 // the very same parsed document, and writes that document into the bundle, so bundle config and bundle
 // graph are two views of one source.
@@ -384,7 +384,7 @@ void FlashvsrDenoiser::compile_dit_and_load_rope(float kv_ratio) {
     OPENVINO_ASSERT(std::filesystem::exists(rope_path),
                     "FlashvsrDenoiser: missing rope table '",
                     rope_path.string(),
-                    "' (see the ovmx_model_convert flashvsr bundle layout)");
+                    "' (see the FlashVSR bundle layout written by the converter)");
     const auto rope_tables = utils::read_safetensors(rope_path);
     for (const auto& [param_name, file_key] : kRopeInputs) {
         const auto it = rope_tables.find(file_key);
@@ -691,13 +691,13 @@ FlashvsrDenoiserLoop::~FlashvsrDenoiserLoop() = default;
 
 bool FlashvsrDenoiserLoop::initialize() {
     const IBaseModuleDesc& module_desc = m_host.desc();
-    // `model_path` names the pre-exported IR bundle directory produced by ovmx_model_convert
+    // `model_path` names the pre-exported IR bundle directory produced by the FlashVSR exporter
     // (lq_proj_in.xml, dit.xml, rope_freqs.f32.safetensors, config.json) -- see this file's header.
     // No single "transformer" IR file / scheduler class applies, which is why this override never
     // calls the base implementation.
     //
     // NOTE: `sparse_ratio`/`local_range`/`kv_ratio` are deliberately NOT read here (and are not
-    // YAML params at all). They describe the bundle, not the deployment, so `FlashvsrDenoiser`
+    // pipeline params at all). They describe the bundle, not the deployment, so `FlashvsrDenoiser`
     // reads them off `m_bundle_dir`'s own config.json in acquire_weights() -- the same reasoning
     // behind the absent `num_dit_layers` param, which comes from the compiled graph itself.
     m_bundle_dir = utils::resolve_model_path(module_desc, "model_path");

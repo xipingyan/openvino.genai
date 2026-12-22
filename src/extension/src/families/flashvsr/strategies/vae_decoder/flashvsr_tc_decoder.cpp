@@ -125,7 +125,7 @@ void FlashvsrTcDecoder::load_decoder(const std::filesystem::path& bundle_dir,
                     "FlashvsrTcDecoder: missing IR '",
                     xml.string(),
                     "'. Bundles exported before the streaming tc_decoder switch contain the one-shot "
-                    "'tc_decoder_first.xml' instead and must be re-exported with ovmx_model_convert.");
+                    "'tc_decoder_first.xml' instead and must be re-exported with genai-cli export --extension.");
     auto model = core->read_model(xml);
 
     // The per-call chunk is the (static) temporal dim of `latents_chunk`; H/W are dynamic since D2.
@@ -144,8 +144,8 @@ void FlashvsrTcDecoder::load_decoder(const std::filesystem::path& bundle_dir,
                     m_chunk_latent_frames,
                     " but the pipeline config expects ",
                     expected_chunk_latent_frames,
-                    ". ovmx_model_convert fixes the tc_decoder chunk at 1 latent frame: re-export the bundle with it "
-                    "or set tc_decoder_chunk_latent_frames to ",
+                    ". The FlashVSR exporter fixes the tc_decoder chunk at 1 latent frame: re-export the bundle "
+                    "with it or set tc_decoder_chunk_latent_frames to ",
                     m_chunk_latent_frames,
                     " (or 0 to accept any).");
 
@@ -159,7 +159,7 @@ void FlashvsrTcDecoder::load_decoder(const std::filesystem::path& bundle_dir,
                         "' exposes the mem state as '",
                         models::FlashvsrTcDecoderIO::kLegacyMemStateInPrefix,
                         "*' Parameters. That bundle predates the stateful tc_decoder and must be "
-                        "re-exported with ovmx_model_convert.");
+                        "re-exported with genai-cli export --extension.");
     }
 
     // Mem-slot geometry: channel counts come from the mem-state `Variable`s, the spatial scales
@@ -210,7 +210,7 @@ void FlashvsrTcDecoder::load_decoder(const std::filesystem::path& bundle_dir,
                     xml.string(),
                     "' is missing the '",
                     models::FlashvsrTcDecoderIO::kRtInfoNamespace,
-                    "' rt_info entries -- re-export the bundle with ovmx_model_convert.");
+                    "' rt_info entries -- re-export the bundle with genai-cli export --extension.");
     m_mem_spatial_scale =
         parse_int_csv(model->get_rt_info<std::string>(models::FlashvsrTcDecoderIO::kRtInfoNamespace,
                                                       models::FlashvsrTcDecoderIO::kRtInfoMemStateSpatialScale),
@@ -321,7 +321,7 @@ void FlashvsrTcDecoder::seed_mem_state(int64_t latent_height, int64_t latent_wid
         OPENVINO_ASSERT(it != states.end(),
                         "FlashvsrTcDecoder: the compiled tc_decoder exposes no state named '",
                         var_id,
-                        "' -- re-export the bundle with ovmx_model_convert.");
+                        "' -- re-export the bundle with genai-cli export --extension.");
         if (m_target_video_height > 0 && m_device.rfind("GPU", 0) == 0) {
             // The static Variable has its full shape already; an init-less GPU ReadValue clears
             // an unset state in device memory on the next infer, without a host zero tensor/upload.

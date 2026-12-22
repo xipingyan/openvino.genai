@@ -61,12 +61,12 @@ private:
     // 0 for an empty/undeclared 'latent_frame_offset' (whole clip, or the first chunk).
     int64_t current_latent_frame_offset();
     // The 'video_streamer' input when one is supplied and callable, else nullptr.
-    std::shared_ptr<genai::VideoStreamerVariant> active_video_streamer();
+    std::shared_ptr<pipeline::VideoStreamerVariant> active_video_streamer();
     // Delivers the chunk published on 'video' to `streamer` (per-chunk mode, or whole-clip keep mode).
-    void stream_decoded_chunk(const genai::VideoStreamerVariant& streamer);
+    void stream_decoded_chunk(const pipeline::VideoStreamerVariant& streamer);
     // Whole-clip + drop: decode straight into `streamer` without assembling the clip.
-    void run_streaming_whole_clip(const genai::VideoStreamerVariant& streamer);
-    void end_stream(const genai::VideoStreamerVariant& streamer, const std::string& write_error = {});
+    void run_streaming_whole_clip(const pipeline::VideoStreamerVariant& streamer);
+    void end_stream(const pipeline::VideoStreamerVariant& streamer, const std::string& write_error = {});
 
     ModuleHost& m_host;
     std::shared_ptr<FlashvsrTcDecoder> m_decoder;

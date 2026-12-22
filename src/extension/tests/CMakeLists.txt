@@ -9,10 +9,19 @@
 
 enable_testing()
 
-# Black box tests of the real extension library through GenericPipeline (CPU only).
+# Black box tests of the real extension library through GenericPipeline (CPU only). They drive the demo_scale_add family,
+# which is OFF by default (GA-16): the tests are registered only when GENAI_EXT_WITH_DEMO_FAMILY=ON actually built that
+# family into the library, otherwise the fixtures reference a model_type the library does not know.
 if(TARGET openvino_genai_extension AND GENAI_EXT_WITH_DEMO_FAMILY)
+    list(FIND GENAI_EXT_ENABLED_FAMILIES "demo_scale_add" _demo_family_index)
+    if(_demo_family_index EQUAL -1)
+        message(FATAL_ERROR
+            "GENAI_EXT_WITH_DEMO_FAMILY=ON but families.yaml does not enable the demo_scale_add family: "
+            "ov_genai_ext_tests would fail at run time.")
+    endif()
     add_executable(ov_genai_ext_tests families/demo_scale_add/demo_scale_add_tests.cpp)
-    target_link_libraries(ov_genai_ext_tests PRIVATE openvino::genai gtest_main)
+    # openvino_genai_extension_sdk: the handshake tests call the exported entry point with an exact host / manifest.
+    target_link_libraries(ov_genai_ext_tests PRIVATE openvino::genai openvino_genai_extension_sdk gtest_main)
     target_compile_definitions(ov_genai_ext_tests PRIVATE
         GENAI_EXT_LIBRARY="$<TARGET_FILE:openvino_genai_extension>"
         GENAI_EXT_WITH_LEGACY_YAML_VALUE="$<IF:$<BOOL:${GENAI_EXT_WITH_LEGACY_YAML}>,ON,OFF>"
@@ -99,6 +108,9 @@ if(TARGET openvino_genai_flashvsr_runtime)
         families/flashvsr/modeling_flashvsr_legal_shape_test.cpp
         families/flashvsr/modeling_flashvsr_time_gather.cpp)
     target_link_libraries(ov_genai_flashvsr_runtime_tests PRIVATE openvino_genai_flashvsr_runtime gtest_main)
+    # The modeling SDK itself is compiled into openvino_genai_extension_engine (this target links it transitively); the
+    # tests only need the SDK's public headers on the include path.
+    target_include_directories(ov_genai_flashvsr_runtime_tests PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
     set_target_properties(ov_genai_flashvsr_runtime_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
     add_test(NAME ov_genai_flashvsr_runtime_tests COMMAND ov_genai_flashvsr_runtime_tests)

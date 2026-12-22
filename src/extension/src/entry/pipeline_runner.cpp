@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "engine/environment/pipeline_environment.hpp"
@@ -134,13 +135,33 @@ nlohmann::ordered_json parse_config(const std::string& text, const std::string& 
     return root;
 }
 
+// A config whose top level "task" names another task does not describe this request. The field is optional (the default
+// config carries it, a variant may omit it), but when it is present it must equal the routed task.
+void check_declared_task(const nlohmann::ordered_json& root, const std::string& task, const std::string& config_name) {
+    auto declared = root.find("task");
+    if (declared == root.end()) {
+        return;
+    }
+    OPENVINO_ASSERT(declared->is_string(), "pipeline config '", config_name, "': 'task' must be a string, got ",
+                    declared->type_name());
+    const std::string declared_task = declared->get<std::string>();
+    OPENVINO_ASSERT(declared_task == task,
+                    "pipeline config '",
+                    config_name,
+                    "' declares task '",
+                    declared_task,
+                    "' but the request was routed on task '",
+                    task,
+                    "'");
+}
+
 // The engine may keep port values after generate() returns; the canonical callback must not outlive the call.
 struct CallbackSlot {
     ov::genai::dev::GenericStreamerCallback callback;
     std::exception_ptr error;  // first exception thrown by the callback; rethrown by generate()
 };
 
-class CallbackVideoStreamer final : public ov::genai::VideoStreamerBase {
+class CallbackVideoStreamer final : public ov::pipeline::VideoStreamerBase {
 public:
     explicit CallbackVideoStreamer(std::shared_ptr<CallbackSlot> slot) : m_slot(std::move(slot)) {}
 
@@ -171,6 +192,16 @@ private:
     std::shared_ptr<CallbackSlot> m_slot;
 };
 
+// GA-14: an Int port is int32 on the wire, while the canonical host value is int64. A silent static_cast would wrap a
+// large value into the opposite sign (or into a small one) and let a wrong request reach the module, so the narrowing
+// is range checked here and rejected at the boundary instead.
+int checked_int_cast(int64_t value, const std::string& port_name) {
+    OPENVINO_ASSERT(value >= std::numeric_limits<int>::min() && value <= std::numeric_limits<int>::max(),
+                    "generate() input '", port_name, "' = ", value, " does not fit the Int (int32) port: the range is [",
+                    std::numeric_limits<int>::min(), ", ", std::numeric_limits<int>::max(), "]");
+    return static_cast<int>(value);
+}
+
 // Canonical scalars are int64 / double / callbacks; ports are declared as Int / Float / VideoStreamerVariantPtr.
 ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical,
                             const ov::pipeline::PipelineDesc& desc,
@@ -181,14 +212,14 @@ ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical,
         for (const auto& port : module->outputs) {
             auto it = result.find(port.name);
             if (it == result.end()) {
-                // An optional streamer is "absent" as an inactive streamer, like the mx samples pass it.
+                // An optional streamer is "absent" as an inactive streamer, so the module sees monostate.
                 if (port.dt_type == ov::pipeline::DataType::VideoStreamerVariantPtr) {
-                    result[port.name] = ov::Any(std::make_shared<ov::genai::VideoStreamerVariant>(std::monostate{}));
+                    result[port.name] = ov::Any(std::make_shared<ov::pipeline::VideoStreamerVariant>(std::monostate{}));
                 }
                 continue;
             }
             if (port.dt_type == ov::pipeline::DataType::Int && it->second.is<int64_t>()) {
-                it->second = ov::Any(static_cast<int>(it->second.as<int64_t>()));
+                it->second = ov::Any(checked_int_cast(it->second.as<int64_t>(), port.name));
             } else if (port.dt_type == ov::pipeline::DataType::Float && it->second.is<double>()) {
                 it->second = ov::Any(static_cast<float>(it->second.as<double>()));
             } else if (port.dt_type == ov::pipeline::DataType::VideoStreamerVariantPtr &&
@@ -196,8 +227,8 @@ ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical,
                 auto slot = std::make_shared<CallbackSlot>();
                 slot->callback = it->second.as<ov::genai::dev::GenericStreamerCallback>();
                 slots.push_back(slot);
-                std::shared_ptr<ov::genai::VideoStreamerBase> streamer = std::make_shared<CallbackVideoStreamer>(slot);
-                it->second = ov::Any(std::make_shared<ov::genai::VideoStreamerVariant>(std::move(streamer)));
+                std::shared_ptr<ov::pipeline::VideoStreamerBase> streamer = std::make_shared<CallbackVideoStreamer>(slot);
+                it->second = ov::Any(std::make_shared<ov::pipeline::VideoStreamerVariant>(std::move(streamer)));
             }
         }
     }
@@ -207,13 +238,14 @@ ov::AnyMap to_engine_inputs(const ov::AnyMap& canonical,
 }  // namespace
 
 PipelineRunner::PipelineRunner(const std::filesystem::path& models_path,
+                               const std::string& task,
                                const std::string& device,
                                const ov::AnyMap& properties,
                                extension_sdk::IHostServices& host,
                                std::shared_ptr<ov::pipeline::ModuleFactory> factory) {
     const auto config_it = properties.find(kConfigProperty);
-    const std::string config_name =
-        config_it != properties.end() ? config_it->second.as<std::string>() : kDefaultPipelineConfig;
+    const bool custom_config = config_it != properties.end();
+    const std::string config_name = custom_config ? config_it->second.as<std::string>() : kDefaultPipelineConfig;
     OPENVINO_ASSERT(std::filesystem::path(config_name).filename() == config_name,
                     "pipeline_config must be a file name inside the model directory, got '",
                     config_name,
@@ -225,6 +257,13 @@ PipelineRunner::PipelineRunner(const std::filesystem::path& models_path,
     nlohmann::ordered_json root = parse_config(text, config_name);
     apply_properties(root, properties);
     substitute_device(root, device);
+    // GA-14: an explicitly selected config file must agree with the task the host routed the request on. The top level
+    // "task" is erased below (the engine schema has none), so a mismatch checked any later would be silently accepted and
+    // a pipeline of another task would run under this task's contract. The default config is the one the family ships
+    // for its task and is exempt; the same declaration comparison is used either way.
+    if (custom_config) {
+        check_declared_task(root, task, config_name);
+    }
     root.erase("task");  // routed by the host; not part of the engine schema
 
     auto desc = ov::pipeline::utils::load_config_from_node(root, models_path.string());

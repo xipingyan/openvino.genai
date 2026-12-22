@@ -109,8 +109,9 @@ if(GENAI_EXT_WITH_CONVERTER)
     # cmake/converter.cmake); the runtime half of the library never sees them.
     target_link_libraries(openvino_genai_extension PRIVATE openvino::core::dev)
 endif()
+# GENAI_EXT_FAMILY_TARGET_LIBS: what the enabled families' sources need beyond the engine (see cmake/families.cmake).
 target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_capabilities
-                      openvino_genai_extension_engine)
+                      openvino_genai_extension_engine ${GENAI_EXT_FAMILY_TARGET_LIBS})
 if(GENAI_EXT_WITH_LEGACY_YAML)
     target_compile_definitions(openvino_genai_extension PRIVATE GENAI_EXT_WITH_LEGACY_YAML)
     target_link_libraries(openvino_genai_extension PRIVATE yaml-cpp)

@@ -7,7 +7,7 @@
 // comment) plus `flashvsr_adain_color_fix()`.
 //
 // STREAMING DECODE. The graph is built for a FIXED per-call latent chunk `T_chunk` (see
-// `ovmx_model_convert`'s flashvsr exporter, fixed at 1 latent frame) and this class loops
+// FlashVSR exporter, fixed at 1 latent frame) and this class loops
 // `total_latent_frames / T_chunk` times, carrying the decoder's mem state between calls in the
 // graph's own stateful `Variable`s, instead of decoding the whole clip in one shot. Two reasons:
 //

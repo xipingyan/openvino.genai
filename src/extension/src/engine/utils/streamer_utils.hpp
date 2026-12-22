@@ -5,24 +5,21 @@
 //                      ov::pipeline::AudioStreamerVariant and
 //                      ov::pipeline::VideoStreamerVariant.
 //
-// Shared by both the facade layer (genai_vlm_pipeline.cpp, genai_omni_pipeline.cpp)
-// and the modules layer (token_queue_streamer.hpp, llm_inference_cb_module.cpp,
-// text_to_speech_module.cpp, …) so neither layer needs to duplicate the same
-// "is this streamer actually callable?" logic.
+// Shared by the entry layer (pipeline_runner.cpp) and the modules layer (vae_decoder and the other
+// capability strategies) so neither duplicates the same "is this streamer actually callable?" logic.
 //
-// NOTE: StreamerVariant is defined in openvino/genai/llm_pipeline.hpp as:
+// NOTE: StreamerVariant is the upstream name for:
 //   using StreamerVariant = std::variant<
 //       std::function<StreamingStatus(std::string)>,
 //       std::shared_ptr<StreamerBase>,
 //       std::monostate>;
-// This header only requires streamer_base.hpp (for StreamerBase/StreamingStatus)
-// and spells out the variant alternatives explicitly, avoiding the heavyweight
-// llm_pipeline.hpp include at the engine layer.
+// This header spells the alternatives out in genai_streamer_types.hpp, which requires only
+// streamer_base.hpp (for StreamerBase/StreamingStatus) and avoids the heavyweight llm_pipeline.hpp
+// include at the engine layer.
 //
-// NOTE: AudioStreamerVariant and its associated types are defined in
-//   engine/utils/genai_audio_streamer_types.hpp (engine-safe, no facade dep).
-// The public facade header pipeline/facade/genai_omni_types.hpp
-// re-exports them from there.
+// NOTE: AudioStreamerVariant / VideoStreamerVariant and their associated types are private engine types
+// (ov::pipeline), defined in engine/utils/genai_streamer_types.hpp. They are not part of the public
+// GenAI API, so no facade header declares them.
 
 #pragma once
 
@@ -95,9 +92,9 @@ inline StreamerVariantT normalize_streamer(StreamerVariantT sv) {
 ///   - std::shared_ptr<AudioStreamerBase>                     — object; may be nullptr
 ///
 /// This mirrors is_active_streamer() for the text StreamerVariant.
-inline bool is_active_audio_streamer(const genai::AudioStreamerVariant& av) {
+inline bool is_active_audio_streamer(const pipeline::AudioStreamerVariant& av) {
     using Fn = std::function<ov::genai::StreamingStatus(const ov::Tensor&)>;
-    using Base = std::shared_ptr<genai::AudioStreamerBase>;
+    using Base = std::shared_ptr<pipeline::AudioStreamerBase>;
 
     if (std::holds_alternative<std::monostate>(av)) {
         return false;
@@ -116,7 +113,7 @@ inline bool is_active_audio_streamer(const genai::AudioStreamerVariant& av) {
 /// An empty std::function or null shared_ptr<AudioStreamerBase> are not safely
 /// invocable.  Collapsing them to monostate here means every downstream site
 /// can rely on a clean value without repeating the same defensiveness.
-inline genai::AudioStreamerVariant normalize_audio_streamer(genai::AudioStreamerVariant av) {
+inline pipeline::AudioStreamerVariant normalize_audio_streamer(pipeline::AudioStreamerVariant av) {
     if (!is_active_audio_streamer(av)) {
         return std::monostate{};
     }
@@ -129,13 +126,13 @@ inline genai::AudioStreamerVariant normalize_audio_streamer(genai::AudioStreamer
 
 /// Returns true when @p vv represents an actively callable video streamer (see
 /// is_active_audio_streamer(); the two variants have the same three alternatives).
-inline bool is_active_video_streamer(const genai::VideoStreamerVariant& vv) {
-    using Base = std::shared_ptr<genai::VideoStreamerBase>;
+inline bool is_active_video_streamer(const pipeline::VideoStreamerVariant& vv) {
+    using Base = std::shared_ptr<pipeline::VideoStreamerBase>;
 
     if (std::holds_alternative<std::monostate>(vv)) {
         return false;
     }
-    if (const auto* fn = std::get_if<genai::VideoStreamerCallback>(&vv)) {
+    if (const auto* fn = std::get_if<pipeline::VideoStreamerCallback>(&vv)) {
         return static_cast<bool>(*fn);
     }
     if (const auto* base = std::get_if<Base>(&vv)) {
@@ -145,7 +142,7 @@ inline bool is_active_video_streamer(const genai::VideoStreamerVariant& vv) {
 }
 
 /// Collapse every inactive form (empty callback, null object) to std::monostate{}.
-inline genai::VideoStreamerVariant normalize_video_streamer(genai::VideoStreamerVariant vv) {
+inline pipeline::VideoStreamerVariant normalize_video_streamer(pipeline::VideoStreamerVariant vv) {
     if (!is_active_video_streamer(vv)) {
         return std::monostate{};
     }
@@ -155,17 +152,17 @@ inline genai::VideoStreamerVariant normalize_video_streamer(genai::VideoStreamer
 /// Deliver one chunk of frames to @p vv. Streaming callbacks must never throw into the pipeline
 /// engine, so an exception escaping the streamer is converted into STOP and its message stored in
 /// @p error (left untouched on success). An inactive streamer reports RUNNING and does nothing.
-inline genai::StreamingStatus dispatch_video_chunk(const genai::VideoStreamerVariant& vv,
+inline genai::StreamingStatus dispatch_video_chunk(const pipeline::VideoStreamerVariant& vv,
                                                    const ov::Tensor& frames,
                                                    std::string& error) {
     if (!is_active_video_streamer(vv)) {
         return genai::StreamingStatus::RUNNING;
     }
     try {
-        if (const auto* fn = std::get_if<genai::VideoStreamerCallback>(&vv)) {
+        if (const auto* fn = std::get_if<pipeline::VideoStreamerCallback>(&vv)) {
             return (*fn)(frames);
         }
-        return std::get<std::shared_ptr<genai::VideoStreamerBase>>(vv)->write(frames);
+        return std::get<std::shared_ptr<pipeline::VideoStreamerBase>>(vv)->write(frames);
     } catch (const std::exception& e) {
         error = e.what();
     } catch (...) {
@@ -177,8 +174,8 @@ inline genai::StreamingStatus dispatch_video_chunk(const genai::VideoStreamerVar
 /// Signal end-of-stream to @p vv. Only the object form has an end hook; a plain callback has
 /// nothing to notify. Exceptions are swallowed and their message stored in @p error, as for
 /// dispatch_video_chunk().
-inline void finish_video_stream(const genai::VideoStreamerVariant& vv, std::string& error) {
-    const auto* base = std::get_if<std::shared_ptr<genai::VideoStreamerBase>>(&vv);
+inline void finish_video_stream(const pipeline::VideoStreamerVariant& vv, std::string& error) {
+    const auto* base = std::get_if<std::shared_ptr<pipeline::VideoStreamerBase>>(&vv);
     if (base == nullptr || *base == nullptr) {
         return;
     }

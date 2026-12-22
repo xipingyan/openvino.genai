@@ -31,10 +31,9 @@ public:
     explicit BackendError(const std::string& msg) : PipelineException("[BackendError] " + msg) {}
 };
 
-// A GenAI.PKG CREATE failure classified as "unsupported" (backend/model/device/API
-// not supported by the worker). This is the ONLY fallback-eligible CREATE error
-// category besides worker-unavailability; every other CREATE failure throws
-// BackendError and is NOT silently retried on the in-process GenAI.MX path.
+// A backend CREATE failure classified as "unsupported": the backend, model, device or
+// requested API is not supported. Every other CREATE failure throws BackendError, which
+// is not retried.
 class GenAiPkgUnsupportedError : public BackendError {
 public:
     explicit GenAiPkgUnsupportedError(const std::string& msg) : BackendError(msg) {}

@@ -36,7 +36,7 @@ struct OV_PIPELINE_MODELING_API FlashvsrDitConfig {
     // the `[tokens, ffn_dim]` hidden activation (the largest single buffer of the first, 6-latent-frame
     // chunk: ~3.3 GiB at 4K) is produced one slice at a time and the GPU memory pool reuses one 1/S-sized
     // buffer for it. The result is mathematically identical; only f16 kernel-selection noise remains.
-    // Recorded in a bundle's config.json by `ovmx_model_convert` (`--ffn-token-splits`).
+    // Recorded in a bundle's config.json by the FlashVSR exporter.
     int32_t ffn_token_splits = 1;
 
     int32_t head_dim() const { return num_heads > 0 ? dim / num_heads : 0; }

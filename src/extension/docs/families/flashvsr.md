@@ -11,7 +11,7 @@ Copyright (C) 2026 Intel Corporation
 
 FlashVSR v1.1 tiny -- SINGLE-SHOT form with a RUNTIME-SELECTABLE output resolution.
 
-Same wiring as pipeline_1080p.yaml (see its header for the two ways the result leaves the pipeline), plus
+Same wiring as `openvino_genai_pipeline.1080p.json` (see its notes below for the two ways the result leaves the pipeline), plus
 two pipeline inputs, `out_w` and `out_h` (Int, pixels), that choose the output resolution of one
 generate() call:
 * both must be multiples of video_preprocess's `size_multiple` (128): the caller rounds up itself
@@ -25,10 +25,10 @@ nothing. A module with a non-zero `target_video_*` always follows the video_geom
 `target_video_*` is then only the INITIAL resolution it compiles for, and should match
 video_preprocess's default.
 
-Default FlashVSR pipeline (`pipeline.yaml`, used when `pipeline_config` is not set).
+Default FlashVSR pipeline (`openvino_genai_pipeline.json`, used when `pipeline_config` is not set).
 
 `out_w`/`out_h` are declared inputs of this pipeline: pass both on every generate() call (0 selects the
-default). Use pipeline_1080p.yaml when the resolution is fixed.
+default). Use `openvino_genai_pipeline.1080p.json` when the resolution is fixed.
 
 Run (pass out_w/out_h as often as needed):
 python samples/python/generic_pipeline.py --models-path <bundle> \
@@ -45,7 +45,7 @@ FlashVSR v1.1 tiny -- SINGLE-SHOT form, fixed 1080p output (1920x1152).
 
 One run() denoises the whole clip into one `video_latents` tensor and one run() decodes all of it, so
 peak host memory is O(total frames) in the latents and, unless the output is streamed (below), in the
-decoded u8 frames. For long videos use the per-chunk loop form (pipeline_long_video_dynamic.yaml), which
+decoded u8 frames. For long videos use the per-chunk loop form (`openvino_genai_pipeline.long_video_dynamic.json`), which
 keeps one chunk in memory at a time.
 
 Two ways to get the result out (the pipeline has no file writer):
@@ -55,10 +55,10 @@ never assembled: vae_decoder streams it to the application one decoder call (a f
 then calls end(), and `video` is left EMPTY. What to do with the chunks (encode, display, ...) is up
 to the application.
 2. `video` on the pipeline result. When the application passes no streamer, vae_decoder assembles the
-whole clip and `video` carries it (u8 [1, 3, F, H, W]) -- the same YAML serves both.
+whole clip and `video` carries it (u8 [1, 3, F, H, W]) -- the same JSON serves both.
 
 Run (selected with the `pipeline_config` property of GenericPipeline):
-python samples/python/generic_pipeline.py --models-path <bundle> --config pipeline_1080p.yaml \
+python samples/python/generic_pipeline.py --models-path <bundle> --config openvino_genai_pipeline.1080p.json \
 --input in.mp4 --output out.avi --ov-extension <...> --genai-extension <...> --max-frames 121
 ```
 
@@ -81,12 +81,12 @@ resolution at CHUNK 0 of the new clip; the models stay resident for the clip's r
 resolution change after chunk 0 is rejected. `video_preprocess` runs outside the loop, so out_w/out_h
 are wired to it only -- the loop body just sees the resulting `video_geometry`.
 
-The 1080p default needs far more device memory than pipeline_long_video_scale_1.5.yaml's 1280x640
+The 1080p default needs far more device memory than `openvino_genai_pipeline.long_video_scale_1.5.json`'s 1280x640
 (see MEMORY).
 
-Relationship to pipeline_1080p.yaml
------------------------------------
-pipeline_1080p.yaml is the SINGLE-SHOT form: one run() denoises the whole clip into one `video_latents`
+Relationship to openvino_genai_pipeline.1080p.json
+--------------------------------------------------
+`openvino_genai_pipeline.1080p.json` is the SINGLE-SHOT form: one run() denoises the whole clip into one `video_latents`
 tensor, then one run() decodes all of it. Its peak is therefore O(total frames) in the latents
 (and, with drop_video_output_when_streaming: false, in the assembled u8 frames).
 
@@ -100,7 +100,7 @@ The ports that make the loop work (all optional, all wired here):
 denoiser_loop.cur_process_idx     <- loop-carried from denoiser_loop.next_process_idx
 vae_decoder.latent_frame_offset   <- denoiser_loop.latent_frame_offset
 vae_decoder.has_more              <- denoiser_loop.has_more_chunks  (also the loop's exit test)
-Unwiring them reverts a module to its whole-clip behaviour, which is what pipeline_1080p.yaml uses.
+Unwiring them reverts a module to its whole-clip behaviour, which is what `openvino_genai_pipeline.1080p.json` uses.
 
 HOW THE RESULT LEAVES THE PIPELINE
 ----------------------------------
@@ -135,7 +135,7 @@ iteration.
 
 WHY THERE IS NO `enable_dynamic_weights` HERE
 ---------------------------------------------
-pipeline_1080p.yaml sets it on denoiser_loop and vae_decoder so the engine releases each compiled model
+`openvino_genai_pipeline.1080p.json` sets it on denoiser_loop and vae_decoder so the engine releases each compiled model
 right after its run(), making the peak max(denoiser, vae) instead of their sum. That is safe
 there because the whole clip is one run().
 
@@ -163,7 +163,7 @@ NOTE: vae_decoder must stay on GPU -- the exported tc_decoder graph does not com
 
 Run (720p output):
 python samples/python/generic_pipeline.py --models-path <bundle> \
---config pipeline_long_video_dynamic.yaml --input in.mp4 --output out.avi \
+--config openvino_genai_pipeline.long_video_dynamic.json --input in.mp4 --output out.avi \
 --ov-extension <...> --genai-extension <...> --out-width 1280 --out-height 768 --max-frames 41
 ```
 
@@ -174,9 +174,9 @@ Copyright (C) 2026 Intel Corporation
 
 FlashVSR v1.1 tiny -- LONG-VIDEO form: per-chunk loop, result streamed to the application.
 
-Relationship to pipeline_1080p.yaml
-------------------------------------
-pipeline_1080p.yaml is the SINGLE-SHOT form: one run() denoises the whole clip into one `video_latents`
+Relationship to openvino_genai_pipeline.1080p.json
+--------------------------------------------------
+`openvino_genai_pipeline.1080p.json` is the SINGLE-SHOT form: one run() denoises the whole clip into one `video_latents`
 tensor, then one run() decodes all of it. Its peak is therefore O(total frames) in the latents
 (and, with drop_video_output_when_streaming: false, in the assembled u8 frames).
 
@@ -190,7 +190,7 @@ The ports that make the loop work (all optional, all wired here):
 denoiser_loop.cur_process_idx     <- loop-carried from denoiser_loop.next_process_idx
 vae_decoder.latent_frame_offset   <- denoiser_loop.latent_frame_offset
 vae_decoder.has_more              <- denoiser_loop.has_more_chunks  (also the loop's exit test)
-Unwiring them reverts a module to its whole-clip behaviour, which is what pipeline_1080p.yaml uses.
+Unwiring them reverts a module to its whole-clip behaviour, which is what `openvino_genai_pipeline.1080p.json` uses.
 
 HOW THE RESULT LEAVES THE PIPELINE
 ----------------------------------
@@ -225,7 +225,7 @@ iteration.
 
 WHY THERE IS NO `enable_dynamic_weights` HERE
 ---------------------------------------------
-pipeline_1080p.yaml sets it on denoiser_loop and vae_decoder so the engine releases each compiled model
+`openvino_genai_pipeline.1080p.json` sets it on denoiser_loop and vae_decoder so the engine releases each compiled model
 right after its run(), making the peak max(denoiser, vae) instead of their sum. That is safe
 there because the whole clip is one run().
 
@@ -256,6 +256,6 @@ NOTE: vae_decoder must stay on GPU -- the exported tc_decoder graph does not com
 
 Run:
 python samples/python/generic_pipeline.py --models-path <bundle> \
---config pipeline_long_video_scale_1.5.yaml --input in.mp4 --output out.avi \
+--config openvino_genai_pipeline.long_video_scale_1.5.json --input in.mp4 --output out.avi \
 --ov-extension <...> --genai-extension <...> --max-frames 41
 ```

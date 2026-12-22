@@ -6,7 +6,10 @@
 # family.cmake and generates register_families.cpp. No YAML library is available at configure time, so the file is
 # parsed with line oriented regexes: keep the row format simple.
 
-option(GENAI_EXT_WITH_DEMO_FAMILY "Build the demo_scale_add test family into the extension" ON)
+# The demo family is a test fixture, not part of the shipped extension: it is OFF by default and only the CI job that
+# exercises it (and the black-box tests in tests/CMakeLists.txt, registered under the same condition) passes
+# -DGENAI_EXT_WITH_DEMO_FAMILY=ON.
+option(GENAI_EXT_WITH_DEMO_FAMILY "Build the demo_scale_add test family into the extension" OFF)
 
 file(STRINGS "${GENAI_EXT_ROOT}/families.yaml" _families_lines)
 set(_current "")
@@ -35,6 +38,9 @@ endforeach()
 set(FAMILY_DECLARATIONS "")
 set(FAMILY_ROWS "")
 set(GENAI_EXT_FAMILY_SOURCES "")
+# Library targets a family's sources need linked into their consumer (e.g. a shared object library a family also links
+# against, so the sources are compiled once). A family's family.cmake appends to this list.
+set(GENAI_EXT_FAMILY_TARGET_LIBS "")
 set(GENAI_EXT_ENABLED_FAMILIES "")
 foreach(_name IN LISTS GENAI_EXT_FAMILY_NAMES)
     if(_family_${_name}_status STREQUAL "demo" AND NOT GENAI_EXT_WITH_DEMO_FAMILY)

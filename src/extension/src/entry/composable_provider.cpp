@@ -46,7 +46,12 @@ std::unique_ptr<extension_sdk::IGenericRunner> ComposablePipelineProvider::creat
             family.register_family(registrar);
         }
     }
-    return std::make_unique<PipelineRunner>(models_path, device, canonical_props, *m_host, std::move(factory));
+    return std::make_unique<PipelineRunner>(models_path,
+                                            task,
+                                            device,
+                                            canonical_props,
+                                            *m_host,
+                                            std::move(factory));
 }
 
 }  // namespace ext

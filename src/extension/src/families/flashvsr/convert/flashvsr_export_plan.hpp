@@ -15,9 +15,8 @@ namespace genai {
 namespace pipeline {
 namespace ext {
 
-/// Export options of the FlashVSR converter. The defaults are the defaults of the FlashVSR exporter of ovmx_model_convert
-/// in openvino.pipeline.mx (src/cpp/tools/ovmx_model_convert/exporters/flashvsr_exporter.cpp); genai-cli has no
-/// argument for them, so a `genai-cli export` always exports with these.
+/// Export options of the FlashVSR converter (families/flashvsr/convert/). genai-cli has no argument for them, so a
+/// `genai-cli export` always exports with these defaults.
 struct FlashvsrExportConfig {
     std::string attention_mode = "block_sparse";      // block_sparse | dense
     std::string block_mask_backend = "cm_kernel";     // cm_kernel | host_f32

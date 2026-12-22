@@ -75,7 +75,7 @@ void FlashvsrVaeDecoder::extend_spec(ModuleSpec& spec) {
                    "Expected per-call latent chunk size of the streaming tc_decoder "
                    "graph. 0 (default) accepts whatever tc_decoder.xml was exported with; a non-zero "
                    "value is asserted against the IR so a stale bundle fails at load time. The value "
-                   "itself is baked in at export time (fixed at 1 by ovmx_model_convert) because the "
+                   "itself is baked in at export time (fixed at 1 by the FlashVSR exporter) because the "
                    "27-op schedule is unrolled over it; it is the decoder's GPU-memory knob "
                    "(~= 197 + 1386*chunk MB).");
     spec.add_param("drop_video_output_when_streaming",
@@ -238,7 +238,7 @@ int64_t FlashvsrVaeDecoder::current_latent_frame_offset() {
     return offset_any.empty() ? 0 : static_cast<int64_t>(offset_any.as<int>());
 }
 
-std::shared_ptr<genai::VideoStreamerVariant> FlashvsrVaeDecoder::active_video_streamer() {
+std::shared_ptr<pipeline::VideoStreamerVariant> FlashvsrVaeDecoder::active_video_streamer() {
     if (!m_host.has_input("video_streamer")) {
         return nullptr;
     }
@@ -246,7 +246,7 @@ std::shared_ptr<genai::VideoStreamerVariant> FlashvsrVaeDecoder::active_video_st
     if (streamer_any.empty()) {
         return nullptr;
     }
-    auto streamer = streamer_any.as<std::shared_ptr<genai::VideoStreamerVariant>>();
+    auto streamer = streamer_any.as<std::shared_ptr<pipeline::VideoStreamerVariant>>();
     return (streamer && is_active_video_streamer(*streamer)) ? streamer : nullptr;
 }
 
@@ -294,7 +294,7 @@ void FlashvsrVaeDecoder::run() {
     }
 }
 
-void FlashvsrVaeDecoder::end_stream(const genai::VideoStreamerVariant& streamer, const std::string& write_error) {
+void FlashvsrVaeDecoder::end_stream(const pipeline::VideoStreamerVariant& streamer, const std::string& write_error) {
     std::string error;
     finish_video_stream(streamer, error);
     m_stream_done = true;
@@ -306,7 +306,7 @@ void FlashvsrVaeDecoder::end_stream(const genai::VideoStreamerVariant& streamer,
     }
 }
 
-void FlashvsrVaeDecoder::run_streaming_whole_clip(const genai::VideoStreamerVariant& streamer) {
+void FlashvsrVaeDecoder::run_streaming_whole_clip(const pipeline::VideoStreamerVariant& streamer) {
     OPENVINO_ASSERT((m_decoder != nullptr), "VAEDecoderModule[", m_host.name(), "]: VAE model not loaded");
     m_host.prepare_inputs();
 
@@ -333,7 +333,7 @@ void FlashvsrVaeDecoder::run_streaming_whole_clip(const genai::VideoStreamerVari
     assign_any(m_host.output(kOutputPort), ov::Any{});
 }
 
-void FlashvsrVaeDecoder::stream_decoded_chunk(const genai::VideoStreamerVariant& streamer) {
+void FlashvsrVaeDecoder::stream_decoded_chunk(const pipeline::VideoStreamerVariant& streamer) {
     if (m_stream_done) {
         return;
     }

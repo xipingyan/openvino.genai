@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -28,18 +27,34 @@ constexpr uint32_t kKindTensor = 1u;
 constexpr uint32_t kKindTensorVector = 2u;
 constexpr uint32_t kKindInt64Vector = 3u;
 
-/// Resolve PIPELINE_DUMP_DIR once. An empty result means dumping is disabled.
+/// Configuration written only by configure(), read once by the lazy statics below. These are engine-internal settings
+/// (not state a module or a pipeline can observe), which is why the resolved values are cached while the raw request is
+/// kept separate: configure() before any dump is the only supported order, and it is what makes the resolved values
+/// comparable across translation units.
+std::string& configured_dump_dir() {
+    static std::string dir;
+    return dir;
+}
+
+std::string& configured_module_filter() {
+    static std::string filter;
+    return filter;
+}
+
+/// The dump directory, set once per process by configure(). Empty means dumping is disabled. A function local static
+/// of a plain (non-configurable) value: the engine has no mutable global state (G10) and, in particular, reading no
+/// environment variable, so a deployed extension cannot start writing tensor payloads to disk because of the ambient
+/// environment. Only an explicit configure() call from the embedding application enables it.
 const std::string& resolved_dump_dir() {
     static const std::string dir = [] {
-        const char* env = std::getenv("PIPELINE_DUMP_DIR");
-        if (env == nullptr || *env == '\0') {
+        const std::string value = configured_dump_dir();
+        if (value.empty()) {
             return std::string{};
         }
-        std::string value(env);
         std::error_code ec;
         std::filesystem::create_directories(value, ec);
         if (ec) {
-            PIPELINE_WARN("tensor_dump: cannot create PIPELINE_DUMP_DIR '%s': %s. Dumping is disabled.",
+            PIPELINE_WARN("tensor_dump: cannot create dump directory '%s': %s. Dumping is disabled.",
                           value.c_str(),
                           ec.message().c_str());
             return std::string{};
@@ -50,15 +65,11 @@ const std::string& resolved_dump_dir() {
     return dir;
 }
 
-/// Optional comma-separated module-name allow list. Empty means "every module".
+/// Optional comma-separated module-name allow list, as given to configure(). Empty means "every module".
 const std::vector<std::string>& module_filter() {
     static const std::vector<std::string> names = [] {
         std::vector<std::string> result;
-        const char* env = std::getenv("PIPELINE_DUMP_MODULES");
-        if (env == nullptr || *env == '\0') {
-            return result;
-        }
-        std::istringstream ss(env);
+        std::istringstream ss(configured_module_filter());
         std::string token;
         while (std::getline(ss, token, ',')) {
             if (!token.empty()) {
@@ -147,6 +158,11 @@ void write_file(const std::string& file_path, const std::vector<int64_t>& values
 }
 
 }  // namespace
+
+void configure(const std::string& dump_dir, const std::string& module_filter) {
+    configured_dump_dir() = dump_dir;
+    configured_module_filter() = module_filter;
+}
 
 bool is_dump_enabled() {
     return !resolved_dump_dir().empty();

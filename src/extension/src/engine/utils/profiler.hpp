@@ -19,7 +19,7 @@ namespace pipeline {
 #ifdef ENABLE_PROFILING_ITT
 namespace itt {
 namespace domains {
-// ITT domain for pipeline.mx — all profiling spans appear under "ov::pipeline" in VTune
+// ITT domain for the pipeline engine — all profiling spans appear under "ov::pipeline" in VTune
 OV_ITT_DOMAIN(Pipeline, "ov::pipeline");
 }  // namespace domains
 }  // namespace itt

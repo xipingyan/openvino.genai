@@ -21,6 +21,7 @@ if(GENAI_EXT_WITH_LEGACY_YAML AND NOT TARGET yaml-cpp)
         string(REGEX REPLACE "cmake_minimum_required\\(VERSION 3\\.4\\)" "cmake_minimum_required(VERSION 3.5)"
                yaml_cmake_content "${yaml_cmake_content}")
         file(WRITE "${yaml-cpp_SOURCE_DIR}/CMakeLists.txt" "${yaml_cmake_content}")
+        set(YAML_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
         set(YAML_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
         set(YAML_CPP_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)

@@ -1,71 +1,24 @@
 // Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
 //
-// genai_streamer_types.hpp — lightweight definition of ov::genai::StreamerVariant.
+// genai_streamer_types.hpp — lightweight definition of the engine's streamer types.
 //
-// Motivation
-// ----------
-// The canonical definition of StreamerVariant lives in the upstream header
-// openvino/genai/llm_pipeline.hpp.  In this repository that path is shadowed by
-// src/cpp/include/openvino/genai/llm_pipeline.hpp, which forwards into the
-// pipeline facade layer (genai_types.hpp, genai_llm_pipeline.hpp).
-// Any module or engine header that includes llm_pipeline.hpp therefore gains an
-// accidental modules→facade (or engine→facade) dependency, which is forbidden by
-// the architecture rules enforced in scripts/check_architecture.py.
+// Text:
+//   ov::genai::StreamerVariant — the canonical definition lives in the upstream header
+//   openvino/genai/llm_pipeline.hpp. Any engine or module header that included that path would gain an
+//   engine→facade dependency, which the architecture rule G15 forbids. This header spells the same three
+//   alternatives out using only openvino/genai/streamer_base.hpp (an upstream leaf header):
+//       std::variant<
+//           std::function<StreamingStatus(std::string)>,   // callback
+//           std::shared_ptr<StreamerBase>,                 // object
+//           std::monostate>                                // no-op sentinel
+//   The variant is declared once, here: include this header instead of llm_pipeline.hpp.
 //
-// This header provides StreamerVariant using only streamer_base.hpp (which is
-// an upstream leaf header and is NOT shadowed).  The three alternatives of the
-// variant are identical to the upstream definition:
-//
-//   std::variant<
-//       std::function<StreamingStatus(std::string)>,   // callback
-//       std::shared_ptr<StreamerBase>,                 // object
-//       std::monostate>                                // no-op sentinel
-//
-// SYNC RULE: If the upstream llm_pipeline.hpp changes the StreamerVariant
-// definition, this header must be updated to match.  The sync is verified by
-// scripts/check_genai_types_sync.py (same script that checks genai_types.hpp).
-//
-// Usage
-// -----
-// Replace:
-//   #include "openvino/genai/llm_pipeline.hpp"   // pulls in shadow → facade
-// With:
-//   #include "pipeline/engine/utils/genai_streamer_types.hpp"   // module/engine safe
-//
-// The type ov::genai::StreamerVariant is then available without any facade dep.
-
-// genai_audio_streamer_types.hpp — lightweight definition of
-//   ov::pipeline::AudioStreamerBase,
-//   ov::pipeline::AudioStreamerCallback,
-//   ov::pipeline::AudioStreamerVariant.
-//
-// Motivation
-// ----------
-// The canonical definitions of these types live in the public facade header
-// pipeline/facade/genai_omni_types.hpp.  That header pulls in
-// facade-layer includes (genai_types.hpp, openvino/genai/generation_config.hpp,
-// etc.) which create an engine→facade or modules→facade dependency — both
-// forbidden by the architecture rules in scripts/check_architecture.py.
-//
-// This header provides the same three types using only engine-safe includes:
-//   - openvino/genai/streamer_base.hpp   (upstream leaf, not shadowed)
-//   - openvino/runtime/tensor.hpp        (upstream leaf, not shadowed)
-//
-// The public facade header (genai_omni_types.hpp) includes this file and uses
-// the types directly, so there is exactly one definition in the binary.
-//
-// SYNC RULE: If AudioStreamerVariant's alternatives ever change in the facade
-// layer, update this file to match and rerun scripts/check_genai_types_sync.py.
-//
-// Usage
-// -----
-// Replace (in engine / module headers):
-//   #include "pipeline/facade/genai_omni_types.hpp"
-// With:
-//   #include "engine/utils/genai_audio_streamer_types.hpp"
-//
-// The types ov::pipeline::AudioStreamerBase, AudioStreamerCallback, and
-// AudioStreamerVariant are then available without any facade dependency.
+// Audio / video (pipeline private):
+//   ov::pipeline::AudioStreamerBase, AudioStreamerCallback, AudioStreamerVariant and their video
+//   counterparts are engine types, not public GenAI API. They live in the private ov::pipeline namespace
+//   defined here (they own no facade header), so nothing outside the engine — and nothing a user of
+//   libopenvino_genai would link against — depends on them.
 
 #pragma once
 
@@ -91,6 +44,10 @@ namespace genai {
 // inactive forms to monostate before passing to downstream sinks.
 using StreamerVariant =
     std::variant<std::function<StreamingStatus(std::string)>, std::shared_ptr<StreamerBase>, std::monostate>;
+
+}  // namespace genai
+
+namespace pipeline {
 
 // ---------------------------------------------------------------------------
 // AudioStreamerBase — OOP interface for streaming PCM audio chunks.
@@ -161,15 +118,5 @@ using VideoStreamerCallback = std::function<ov::genai::StreamingStatus(const ov:
 // ---------------------------------------------------------------------------
 using VideoStreamerVariant = std::variant<std::monostate, VideoStreamerCallback, std::shared_ptr<VideoStreamerBase>>;
 
-}  // namespace genai
-
-namespace pipeline {
-// Pipeline-owned spelling for omni facade consumers that state ov::pipeline
-// types directly (shadow-header removal, shadow-header removal). Note: the
-// ov::genai::OmniSpeechStreamerVariant name is intentionally NOT aliased here —
-// in release-closure TUs that name is owned by the real upstream
-// openvino/genai/omni/speech_streamer_base.hpp with a different variant shape.
-using OmniSpeechStreamerVariant = genai::AudioStreamerVariant;
 }  // namespace pipeline
-
 }  // namespace ov

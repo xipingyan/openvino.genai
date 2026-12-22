@@ -6,10 +6,12 @@
 // isolation from a small single-module YAML config instead of re-running the whole
 // pipeline.
 //
-// Enabled only when PIPELINE_DUMP_DIR is set; otherwise every entry point is a cheap
-// no-op and pipeline behaviour is unchanged. The engine hook that drives this skips the
-// boundary modules (ParameterModule / ResultModule), whose ports only mirror values already
-// dumped under the real producing/consuming module.
+// Enabled only through an explicit configure() call; otherwise every entry point is a cheap
+// no-op and pipeline behaviour is unchanged. There is deliberately no environment variable
+// switch: the extension never reads configuration from the ambient process environment, so a
+// deployment cannot start writing tensor payloads to disk by accident. The engine hook that
+// drives this skips the boundary modules (ParameterModule / ResultModule), whose ports only
+// mirror values already dumped under the real producing/consuming module.
 //
 // ---------------------------------------------------------------------------
 // File format (little-endian; version 1)
@@ -29,10 +31,9 @@
 //     bytes   u64      payload size
 //     data    byte[bytes]    raw contiguous element data
 //
-// The sample-side reader lives in samples/utils/tensor_dat_loader.hpp. Samples may not
-// include engine headers, so the two implementations are deliberately separate; the magic
-// and version fields plus the round-trip test in
-// tests/cpp/unit/samples/test_tensor_dat_dump_load.cpp keep them in sync.
+// A dump written here is read back by a single-module replay config; the reader lives in the
+// replay tooling, not in this library. The magic and version fields above are what keeps the
+// two sides in sync.
 
 #pragma once
 
@@ -46,14 +47,20 @@ namespace ov {
 namespace pipeline {
 namespace tensor_dump {
 
-/// True when PIPELINE_DUMP_DIR is set to a non-empty value. Evaluated once per process.
+/// Enable port dumping into `dump_dir` (`module_filter` is an optional comma-separated module-name allow list; empty
+/// means every module). An empty `dump_dir` leaves dumping disabled. Call before the first generate(): the resolved
+/// values are cached once per process. This is the only way to enable dumping, and it is a deliberate call from the
+/// application or a test, never an environment variable.
+void configure(const std::string& dump_dir, const std::string& module_filter = {});
+
+/// True when dumping was enabled by configure(). Evaluated once per process.
 bool is_dump_enabled();
 
 /// Directory dumps are written to, or an empty string when dumping is disabled.
 const std::string& dump_dir();
 
-/// True when `module_name` passes the optional PIPELINE_DUMP_MODULES filter (a
-/// comma-separated module-name allow list). Always true when the filter is unset.
+/// True when `module_name` passes the optional module allow list given to configure().
+/// Always true when the list is empty.
 bool is_module_selected(const std::string& module_name);
 
 /// Which side of a module a dumped port belongs to.

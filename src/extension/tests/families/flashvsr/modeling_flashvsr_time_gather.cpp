@@ -412,7 +412,7 @@ TEST(FlashvsrTimeGatherTest, TcDecoderCondWindowsMatchHostReference) {
         expect_bit_exact(actual, gather_frames_clamped_reference(src, start, cond_per_chunk));
     }
 
-    // A multi-latent-frame tc_decoder bundle (chunk 2; `ovmx_model_convert` fixes it at 1) takes 8-frame windows; same
+    // A multi-latent-frame tc_decoder bundle (chunk 2; the FlashVSR exporter fixes it at 1) takes 8-frame windows; same
     // arithmetic, larger stride.
     models::FlashvsrTimeGather wide_gather = make_cpu_gather();
     for (int64_t call = 0; call < kTLatent / 2; ++call) {
