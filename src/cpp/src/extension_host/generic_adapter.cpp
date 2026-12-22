@@ -17,9 +17,7 @@ ExtensionGenericAdapter::ExtensionGenericAdapter(const RouteMatch& route,
                                                  const ov::AnyMap& properties)
     : m_extension(route.extension),
       m_task(route.task) {
-    ov::AnyMap props = properties;
-    props.erase("extensions");  // loading goes through ov::genai::dev::add_extension only
-    const auto canonical_props = canonicalize_inputs(props, "properties");
+    const auto canonical_props = canonicalize_inputs(properties, "properties");
     try {
         m_runner = m_extension->provider->create_runner(m_task, models_path, device, canonical_props);
     } catch (const ov::Exception&) {

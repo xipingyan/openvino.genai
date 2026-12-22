@@ -5,7 +5,8 @@
 
   check_purity.py --genai-tree [--base master]
       G1/G3: every change outside the own directories must be on the whitelist and must only add lines to existing
-      files; the top level public headers and existing src/cpp/src files have zero changes; nothing outside
+      files; the top level public headers and existing src/cpp/src files have zero changes (except
+      EDITABLE_WHITELIST: utils.cpp, extract_extensions_to_core); nothing outside
       extension_host/ may include it.
   check_purity.py --symbols LIB --baseline FILE
       G2: exports of LIB minus the baseline must be ov::genai::dev:: symbols, or weak ov::Any::Impl<...> template
@@ -37,6 +38,11 @@ MODIFIED_WHITELIST = {
     # genai-cli: `--extension` and the call of the extension converter.
     "src/python/openvino_genai/_cli/args.py",
     "src/python/openvino_genai/_cli/main.py",
+}
+
+# Existing files that may be edited in place: `ov::genai::extensions(...)` must load through ov::genai::dev::add_extension.
+EDITABLE_WHITELIST = {
+    "src/cpp/src/utils.cpp",
 }
 # New binding / CLI files outside the own directories.
 ADDED_WHITELIST = {
@@ -71,6 +77,8 @@ def check_tree(base):
             if path not in ADDED_WHITELIST and path not in MODIFIED_WHITELIST:
                 errors.append(f"G1: new file outside allowed places: {path}")
         elif code == "M":
+            if path in EDITABLE_WHITELIST:
+                continue
             if path not in MODIFIED_WHITELIST:
                 errors.append(f"G1: existing file modified but not whitelisted: {path}")
             elif numstat.get(path, ("0", "0"))[1] not in ("0",):

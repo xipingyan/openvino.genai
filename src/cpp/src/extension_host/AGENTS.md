@@ -11,5 +11,6 @@ Rules (G1, G3, G14):
   virtual SPI in `openvino/genai/extension_sdk/`.
 - Read from a model directory only the top level `task` of `openvino_genai_pipeline.json` (at most 1 MiB). Libraries are
   loaded only by explicit `add_extension()` calls (plus the Runtime extension a GenAI extension declares in its manifest).
+  The `ov::genai::extensions(...)` property takes the same path (`utils::extract_extensions_to_core` -> `dev::add_extension`).
 - Libraries are loaded with `RTLD_NOW | RTLD_LOCAL` and never unloaded.
 - Only the canonical value set crosses the boundary (`canonical_value.hpp`).

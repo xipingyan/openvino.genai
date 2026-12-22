@@ -18,8 +18,9 @@ namespace dev {
 /**
  * @brief Experimental. Loads an extension library explicitly (process wide). The library may be an OpenVINO runtime
  * extension, a GenAI extension or both; the Runtime extension a GenAI extension links against is registered
- * automatically. Calling it again with the same path is a no-op. Throws ov::Exception and leaves no state behind if
- * the library is rejected. The library stays loaded until the process exits.
+ * automatically. Calling it again with the same path is a no-op. Throws ov::Exception and registers no GenAI
+ * capability if the library is rejected; like every loaded library it stays mapped until the process exits.
+ * The `ov::genai::extensions(...)` property of the pipelines goes through this function too.
  */
 OPENVINO_GENAI_EXPORTS void add_extension(const std::filesystem::path& library_path);
 

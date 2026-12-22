@@ -215,14 +215,55 @@ TEST_F(HostExtensionTest, VariadicConstructorsCompile) {
     EXPECT_EQ(out.at("k").as<int64_t>(), 1);
 }
 
-TEST_F(HostExtensionTest, ExtensionsPropertyIsStripped) {
-    auto dir = make_model_dir("strip", "echo.marker");
+TEST_F(HostExtensionTest, ExtensionsPropertyLoadsThroughTheRegistryAndIsStripped) {
+    // mock_ok2 is not loaded explicitly: the property alone makes its task resolvable.
+    auto dir = make_model_dir("strip", "echo2.marker");
     ov::genai::dev::GenericPipeline pipe(dir,
                                     "CPU",
-                                    {ov::genai::extensions(std::vector<std::filesystem::path>{"/does/not/matter.so"}),
+                                    {ov::genai::extensions(std::vector<std::filesystem::path>{mock_path("mock_ok2")}),
                                      {"keep", 1}});
+    EXPECT_EQ(pipe.task_type(), "ext_echo2");
     auto keys = pipe.generate(ov::AnyMap{}).at("prop_keys").as<std::vector<std::string>>();
     EXPECT_EQ(keys, (std::vector<std::string>{"keep"}));
+    // Same library again, by property and explicitly: one registration.
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok2")));
+    EXPECT_NO_THROW(ov::genai::dev::GenericPipeline(
+        dir,
+        "CPU",
+        {ov::genai::extensions(std::vector<std::filesystem::path>{mock_path("mock_ok2")})}));
+}
+
+TEST_F(HostExtensionTest, ExtensionsPropertyWithRejectedLibraryFails) {
+    auto dir = make_model_dir("strip_bad", "echo.marker");
+    const auto msg = error_of([&] {
+        ov::genai::dev::GenericPipeline(
+            dir,
+            "CPU",
+            {ov::genai::extensions(std::vector<std::filesystem::path>{"/does/not/matter.so"})});
+    });
+    EXPECT_NE(msg.find("Cannot load extension library"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, ExporterOnlyLibraryIsAccepted) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_exporter_only")));
+    const auto report = ov::genai::dev::export_model_with_extensions("mock_model_only", "/model", "/out", {}, true);
+    EXPECT_TRUE(report.has_value());
+}
+
+TEST_F(HostExtensionTest, LibraryWithoutAnyCapabilityIsRejected) {
+    const auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_no_capability"));
+    });
+    EXPECT_NE(msg.find("provides none of the capabilities"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, OpenVinoQueryEntryAloneIsRecognizedAsAnExtension) {
+    // Forwarded to the OpenVINO Core, whose handshake rejects it: not the "neither entry point" error of the host.
+    const auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_ov_query_only"));
+    });
+    EXPECT_FALSE(msg.empty());
+    EXPECT_EQ(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
 }
 
 TEST_F(HostExtensionTest, NonCanonicalPropertyIsRejectedWithPath) {

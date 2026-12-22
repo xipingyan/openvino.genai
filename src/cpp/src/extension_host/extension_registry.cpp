@@ -32,6 +32,7 @@ namespace {
 
 constexpr const char* kPipelineConfigName = "openvino_genai_pipeline.json";
 constexpr std::uintmax_t kMaxPipelineConfigBytes = 1u << 20;
+constexpr const char* kOvQueryEntryName = "ov_query_runtime_extension";
 constexpr const char* kOvEntryName = "ov_create_runtime_extensions";
 constexpr const char* kOvLegacyEntryName = "create_extensions";
 
@@ -78,9 +79,12 @@ std::filesystem::path loaded_library_path(const std::string& soname) {
     if (handle == nullptr) {
         return {};
     }
-    void* symbol = dlsym(handle, kOvEntryName);
-    if (symbol == nullptr) {
-        symbol = dlsym(handle, kOvLegacyEntryName);
+    void* symbol = nullptr;
+    for (const char* name : {kOvQueryEntryName, kOvEntryName, kOvLegacyEntryName}) {
+        symbol = dlsym(handle, name);
+        if (symbol != nullptr) {
+            break;
+        }
     }
     std::filesystem::path result;
     Dl_info info{};
@@ -196,8 +200,9 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
     try {
         result->provider = static_cast<extension_sdk::IGenericPipelineProvider*>(
             manifest.module->query_capability(extension_sdk::CapabilityId::GenericPipelineProvider));
-        OPENVINO_ASSERT(result->provider != nullptr, where, ": does not provide GenericPipelineProvider");
-        result->tasks = result->provider->declared_tasks();
+        if (result->provider != nullptr) {
+            result->tasks = result->provider->declared_tasks();
+        }
         result->exporter = static_cast<extension_sdk::IModelExporter*>(
             manifest.module->query_capability(extension_sdk::CapabilityId::ModelExporter));
         if (result->exporter != nullptr) {
@@ -208,12 +213,17 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
     } catch (const std::exception& e) {
         OPENVINO_THROW(where, ": ", e.what());
     }
-    OPENVINO_ASSERT(!result->tasks.empty(), where, ": declares no tasks");
-    for (const auto& task : result->tasks) {
-        OPENVINO_ASSERT(!task.empty(), where, ": declares an empty task name");
+    OPENVINO_ASSERT(result->provider != nullptr || result->exporter != nullptr,
+                    where,
+                    ": provides none of the capabilities of this host (GenericPipelineProvider, ModelExporter)");
+    if (result->provider != nullptr) {
+        OPENVINO_ASSERT(!result->tasks.empty(), where, ": declares no tasks");
+        for (const auto& task : result->tasks) {
+            OPENVINO_ASSERT(!task.empty(), where, ": declares an empty task name");
+        }
+        std::set<std::string> unique(result->tasks.begin(), result->tasks.end());
+        OPENVINO_ASSERT(unique.size() == result->tasks.size(), where, ": declares a task more than once");
     }
-    std::set<std::string> unique(result->tasks.begin(), result->tasks.end());
-    OPENVINO_ASSERT(unique.size() == result->tasks.size(), where, ": declares a task more than once");
 
     if (result->exporter != nullptr) {
         OPENVINO_ASSERT(!result->model_types.empty(), where, ": ModelExporter declares no model types");
@@ -229,7 +239,8 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
 }
 
 bool has_ov_entry(void* library) {
-    return find_symbol(library, kOvEntryName) != nullptr || find_symbol(library, kOvLegacyEntryName) != nullptr;
+    return find_symbol(library, kOvQueryEntryName) != nullptr || find_symbol(library, kOvEntryName) != nullptr ||
+           find_symbol(library, kOvLegacyEntryName) != nullptr;
 }
 
 // Top level `task` of <models_path>/openvino_genai_pipeline.json; empty if the file does not exist.

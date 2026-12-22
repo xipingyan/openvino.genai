@@ -5,10 +5,22 @@
 #include "openvino/genai/dev/generic_pipeline.hpp"
 
 #include "extension_host/generic_adapter.hpp"
+#include "utils.hpp"
 
 namespace ov {
 namespace genai {
 namespace dev {
+
+namespace {
+
+// Loads the libraries of the `extensions` property (as dev::add_extension does) before the task is resolved.
+ov::AnyMap load_extensions_property(const ov::AnyMap& properties) {
+    ov::AnyMap rest = properties;
+    utils::extract_extensions_to_core(rest);
+    return rest;
+}
+
+}  // namespace
 
 class GenericPipeline::Impl {
 public:
@@ -16,11 +28,13 @@ public:
          const std::filesystem::path& models_path,
          const std::string& device,
          const ov::AnyMap& properties)
-        : m_adapter(detail::ExtensionRegistry::instance().resolve(task, models_path),
+        : m_properties(load_extensions_property(properties)),
+          m_adapter(detail::ExtensionRegistry::instance().resolve(task, models_path),
                     models_path,
                     device,
-                    properties) {}
+                    m_properties) {}
 
+    ov::AnyMap m_properties;
     detail::ExtensionGenericAdapter m_adapter;
 };
 

@@ -9,6 +9,8 @@
 //   MOCK_NO_GENAI_ENTRY    does not export ov_genai_query_extension
 //   MOCK_OV_CREATE_EXTENSIONS  also exports the OpenVINO `create_extensions` entry (empty list)
 //   MOCK_OV_FAIL           also exports `ov_create_runtime_extensions` that fails the OpenVINO handshake
+//   MOCK_OV_QUERY_ONLY     also exports `ov_query_runtime_extension` (fails the OpenVINO handshake)
+//   MOCK_NO_PROVIDER       does not offer the GenericPipelineProvider capability
 //   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
 //   MOCK_DEP_SONAME        declares this library as a Runtime extension dependency in the manifest
 //   MOCK_DEP_LINKED        also references a symbol of that library, so it is a DT_NEEDED of this one
@@ -227,9 +229,11 @@ public:
         return "mock_extension_" MOCK_TASK;
     }
     void* query_capability(CapabilityId id) noexcept override {
+#ifndef MOCK_NO_PROVIDER
         if (id == CapabilityId::GenericPipelineProvider) {
             return static_cast<IGenericPipelineProvider*>(&m_provider);
         }
+#endif
 #ifdef MOCK_EXPORT_TYPE
         if (id == CapabilityId::ModelExporter) {
             return static_cast<IModelExporter*>(&m_exporter);
@@ -298,7 +302,13 @@ extern "C" OPENVINO_EXTENSION_C_API void create_extensions(std::vector<ov::Exten
 #endif
 
 #ifdef MOCK_OV_FAIL
-extern "C" OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtensionManifest*) {
+extern "C" OPENVINO_EXTENSION_C_API int32_t ov_create_runtime_extensions(OvRuntimeExtensionPayload*) {
+    return OV_EXT_STATUS_INTERNAL_ERROR;
+}
+#endif
+
+#ifdef MOCK_OV_QUERY_ONLY
+extern "C" OPENVINO_EXTENSION_C_API int32_t ov_query_runtime_extension(OvRuntimeExtensionInfo*) {
     return OV_EXT_STATUS_INTERNAL_ERROR;
 }
 #endif

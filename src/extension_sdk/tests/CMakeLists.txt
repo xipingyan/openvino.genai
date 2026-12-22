@@ -22,12 +22,15 @@ endif()
 
 set(MOCK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mock_extension")
 set(MOCK_OUT_DIR "${CMAKE_BINARY_DIR}/genai_ext_fixtures")
+# extension_abi.h (OpenVINO developer API) is only used by the dual-entry mocks.
+set(MOCK_OV_DEV_API "${GENAI_EXT_OV_SOURCE_DIR}/src/core/dev_api")
 
 # add_mock_extension(<name> [DEFINITIONS <defs>...] [LINK <targets>...])
 function(add_mock_extension name)
     cmake_parse_arguments(MOCK "" "" "DEFINITIONS;LINK" ${ARGN})
     add_library(${name} SHARED "${MOCK_DIR}/mock_extension.cpp")
     target_link_libraries(${name} PRIVATE openvino_genai_extension_sdk ${MOCK_LINK})
+    target_include_directories(${name} PRIVATE "${MOCK_OV_DEV_API}")
     target_compile_definitions(${name} PRIVATE ${MOCK_DEFINITIONS})
     set_target_properties(${name} PROPERTIES
         CXX_VISIBILITY_PRESET hidden
@@ -40,6 +43,7 @@ endfunction()
 # A mock "Runtime extension": an OpenVINO extension library (libmock_rt_ext.so) that mock_dep_* link against.
 add_library(mock_rt_ext SHARED "${MOCK_DIR}/mock_extension.cpp")
 target_link_libraries(mock_rt_ext PRIVATE openvino_genai_extension_sdk)
+target_include_directories(mock_rt_ext PRIVATE "${MOCK_OV_DEV_API}")
 target_compile_definitions(mock_rt_ext PRIVATE MOCK_NO_GENAI_ENTRY MOCK_OV_CREATE_EXTENSIONS)
 set_target_properties(mock_rt_ext PROPERTIES
     CXX_VISIBILITY_PRESET hidden
@@ -60,6 +64,10 @@ add_mock_extension(mock_ov_only DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_OV_CREATE_E
 add_mock_extension(mock_exporter DEFINITIONS MOCK_TASK="ext_exporter" MOCK_EXPORT_TYPE="mock_model"
                    MOCK_OV_CREATE_EXTENSIONS)
 add_mock_extension(mock_exporter_dup DEFINITIONS MOCK_TASK="ext_exporter_dup" MOCK_EXPORT_TYPE="mock_model")
+# ModelExporter only (no GenericPipelineProvider) / no capability at all / OpenVINO query entry only.
+add_mock_extension(mock_exporter_only DEFINITIONS MOCK_NO_PROVIDER MOCK_EXPORT_TYPE="mock_model_only")
+add_mock_extension(mock_no_capability DEFINITIONS MOCK_NO_PROVIDER)
+add_mock_extension(mock_ov_query_only DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_OV_QUERY_ONLY)
 # Declares libmock_rt_ext.so in the manifest and links it (DT_NEEDED).
 add_mock_extension(mock_dep_ok DEFINITIONS MOCK_TASK="ext_dep_ok" MOCK_DEP_SONAME="libmock_rt_ext.so"
                    MOCK_DEP_LINKED LINK mock_rt_ext)
@@ -71,7 +79,7 @@ target_link_options(mock_undefined_symbol PRIVATE "LINKER:--unresolved-symbols=i
 
 set(MOCK_TARGETS mock_ok mock_ok2 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry mock_dual mock_ov_fail
                  mock_ov_only mock_exporter mock_exporter_dup mock_rt_ext mock_dep_ok mock_dep_missing
-                 mock_undefined_symbol)
+                 mock_undefined_symbol mock_exporter_only mock_no_capability mock_ov_query_only)
 
 function(add_host_test name source)
     add_executable(${name} ${source})

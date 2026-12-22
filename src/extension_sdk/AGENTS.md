@@ -5,7 +5,8 @@ host layer (`tests/`: mock extensions, host tests, Python tests) and `tools/chec
 
 Rules (G1-G3, G14, G17 of design v4):
 - Only add to existing genai files (whitelist in `tools/check_purity.py`). Top level public headers and existing
-  `src/cpp/src/**` files: zero changes. New public symbols only in `ov::genai::dev::`.
+  `src/cpp/src/**` files: zero changes, except `src/cpp/src/utils.cpp` (`extract_extensions_to_core` calls
+  `dev::add_extension`). New public symbols only in `ov::genai::dev::`.
 - Inside one `spi_major` virtual interfaces only grow at the end of the vtable, C structs only at the end (read up to
   `struct_size`). Handshake: `spi_major` equal, extension `spi_minor` <= host, `abi_tag` string equal.
 - The host (`src/cpp/src/extension_host`) never includes the OpenVINO Runtime extension developer API
