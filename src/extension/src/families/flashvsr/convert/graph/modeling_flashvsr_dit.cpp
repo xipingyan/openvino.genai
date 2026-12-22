@@ -36,7 +36,7 @@
 #include "families/flashvsr/runtime/modeling_flashvsr_dynamic_block_mask.hpp"
 #include "families/flashvsr/convert/graph/modeling_flashvsr_rope.hpp"
 #include "families/flashvsr/convert/graph/ve1_ops.hpp"
-#include <openvino/extension/dev/ops/ve1/block_sparse_attention.hpp>
+#include <openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp>
 #include "modeling/ops/llm.hpp"
 #include "modeling/ops/nn.hpp"
 #include "modeling/ops/ops.hpp"
@@ -963,12 +963,11 @@ FlashvsrSelfAttention::Output FlashvsrSelfAttention::forward_dynamic_fhw(const T
                                                                 k_ring_windows,
                                                                 k_cur_static.output(),
                                                                 local_mask->output(),
-                                                                n_new,
                                                                 topk->output(),
                                                                 valid_slots,
                                                                 num_heads_,
                                                                 num_slots,
-                                                                /*batch_size=*/1,
+                                                                cache_precision == FlashvsrCachePrecision::Int8,
                                                                 key_cache_by_channel),
                                     op_ctx);
         } else {
@@ -1028,6 +1027,7 @@ FlashvsrSelfAttention::Output FlashvsrSelfAttention::forward_dynamic_fhw(const T
                                                           k_bsa_cur.output(),
                                                           v_bsa_cur.output(),
                                                           base_blockmask.output(),
+                                                          scale_,
                                                           slot_ids,
                                                           block_s,
                                                           block_s,
@@ -1561,9 +1561,13 @@ std::shared_ptr<ov::Model> create_flashvsr_dit_model(const FlashvsrConfig& cfg_i
                         "flashvsr: BY_CHANNEL int8 key cache requires head_dim to be a multiple of 4, got ",
                         head_dim);
         const int64_t cache_head_dim_k =
-            ov::op::extension::ve1::BlockSparseAttention::get_packed_cache_last_dim(head_dim, int8_cache, key_by_channel);
+            ov::op::extension::ve1::BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(head_dim,
+                                                                                                  int8_cache,
+                                                                                                  key_by_channel);
         const int64_t cache_head_dim_v =
-            ov::op::extension::ve1::BlockSparseAttention::get_packed_cache_last_dim(head_dim, int8_cache, false);
+            ov::op::extension::ve1::BlockSparseAttentionWithCacheWrite::get_packed_cache_last_dim(head_dim,
+                                                                                                  int8_cache,
+                                                                                                  false);
         const ov::element::Type cache_elem_type = int8_cache ? ov::element::u8 : ov::element::f16;
         Tensor pre_k =
             ctx.parameter(ck_name, cache_elem_type, ov::PartialShape{1, -1, cfg.dit.num_heads, cache_head_dim_k});
