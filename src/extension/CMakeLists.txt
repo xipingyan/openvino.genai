@@ -78,6 +78,8 @@ add_library(openvino_genai_extension SHARED
 target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
 if(GENAI_EXT_WITH_CONVERTER)
     target_include_directories(openvino_genai_extension SYSTEM PRIVATE ${GENAI_EXT_CONVERTER_INCLUDE_DIRS})
+    # ve1 op classes (developer API); the library must be found next to libopenvino at run time (LD_LIBRARY_PATH / RPATH).
+    target_link_libraries(openvino_genai_extension PRIVATE openvino::runtime::extension)
 endif()
 target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_capabilities
                       openvino_genai_extension_engine)

@@ -4,41 +4,15 @@
 
 #include "families/flashvsr/convert/graph/ve1_ops.hpp"
 
-#include <openvino/core/except.hpp>
-#include <openvino/runtime/extension/op_factory.hpp>
+#include <openvino/extension/dev/ops/ve1/block_sparse_attention_cache_write.hpp>
+#include <openvino/extension/dev/ops/ve1/draft_block_mask.hpp>
 
 namespace ov {
 namespace pipeline {
 namespace modeling {
 namespace models {
 
-namespace {
-
-constexpr int64_t kByTokenMetaWidth = 4;
-constexpr int64_t kByChannelGroupSize = 16;
-
-ov::Output<ov::Node> create_ve1_op(OpContext& ctx,
-                                   const std::string& type,
-                                   const ov::OutputVector& inputs,
-                                   const ov::AnyMap& attributes) {
-    const ov::Core* core = ctx.core();
-    OPENVINO_ASSERT(core != nullptr, "ve1 ", type, ": the graph build has no ov::Core to create the operation with");
-    try {
-        return ov::create_op(*core, type, "ve1", inputs, attributes).at(0);
-    } catch (const ov::Exception& e) {
-        OPENVINO_THROW("cannot create the ve1 operation ",
-                       type,
-                       ": ",
-                       e.what(),
-                       " (the OpenVINO runtime extension libopenvino_runtime_extension.so must be loaded in the Core: "
-                       "pass --extension with its path)");
-    }
-}
-
-}  // namespace
-
-ov::Output<ov::Node> create_ve1_draft_block_mask(OpContext& ctx,
-                                                 const ov::Output<ov::Node>& q_windows,
+ov::Output<ov::Node> create_ve1_draft_block_mask(const ov::Output<ov::Node>& q_windows,
                                                  const ov::Output<ov::Node>& k_ring_windows,
                                                  const ov::Output<ov::Node>& k_cur_windows,
                                                  const ov::Output<ov::Node>& local_mask,
@@ -49,21 +23,21 @@ ov::Output<ov::Node> create_ve1_draft_block_mask(OpContext& ctx,
                                                  int64_t num_slots,
                                                  int64_t batch_size,
                                                  bool key_cache_by_channel) {
-    return create_ve1_op(
-        ctx,
-        "DraftBlockMask",
-        {q_windows, k_ring_windows, k_cur_windows, local_mask, seqlen, topk, valid_slots},
-        // `seqlen`/`topk` are the runtime inputs; -1 is the "not a constant" sentinel of the operation.
-        {{"num_heads", num_heads},
-         {"seqlen", int64_t{-1}},
-         {"topk", int64_t{-1}},
-         {"num_slots", num_slots},
-         {"batch_size", batch_size},
-         {"key_cache_by_channel", key_cache_by_channel}});
+    return std::make_shared<ov::op::extension::ve1::DraftBlockMask>(q_windows,
+                                                                    k_ring_windows,
+                                                                    k_cur_windows,
+                                                                    local_mask,
+                                                                    seqlen,
+                                                                    topk,
+                                                                    valid_slots,
+                                                                    num_heads,
+                                                                    num_slots,
+                                                                    batch_size,
+                                                                    key_cache_by_channel)
+        ->output(0);
 }
 
-ov::Output<ov::Node> create_ve1_block_sparse_attention(OpContext& ctx,
-                                                       const ov::Output<ov::Node>& query,
+ov::Output<ov::Node> create_ve1_block_sparse_attention(const ov::Output<ov::Node>& query,
                                                        const ov::Output<ov::Node>& key_cache,
                                                        const ov::Output<ov::Node>& value_cache,
                                                        const ov::Output<ov::Node>& key_cur,
@@ -74,21 +48,18 @@ ov::Output<ov::Node> create_ve1_block_sparse_attention(OpContext& ctx,
                                                        int64_t block_size_kv,
                                                        bool causal,
                                                        bool key_cache_by_channel) {
-    return create_ve1_op(ctx,
-                         "BlockSparseAttention",
-                         {query, key_cache, value_cache, key_cur, value_cur, block_mask, write_indices},
-                         {{"causal", causal},
-                          {"block_size_q", block_size_q},
-                          {"block_size_kv", block_size_kv},
-                          {"write_to_cache", true},
-                          {"key_cache_by_channel", key_cache_by_channel}});
-}
-
-int64_t ve1_packed_cache_last_dim(int64_t head_dim, bool compressed, bool by_channel) {
-    if (!compressed) {
-        return head_dim;
-    }
-    return by_channel ? head_dim + head_dim * kByTokenMetaWidth / kByChannelGroupSize : head_dim + kByTokenMetaWidth;
+    return std::make_shared<ov::op::extension::ve1::BlockSparseAttentionWithCacheWrite>(query,
+                                                                                        key_cache,
+                                                                                        value_cache,
+                                                                                        key_cur,
+                                                                                        value_cur,
+                                                                                        block_mask,
+                                                                                        write_indices,
+                                                                                        block_size_q,
+                                                                                        block_size_kv,
+                                                                                        causal,
+                                                                                        key_cache_by_channel)
+        ->output(0);
 }
 
 }  // namespace models

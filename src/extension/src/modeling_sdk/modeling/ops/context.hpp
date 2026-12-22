@@ -24,17 +24,7 @@ public:
     ov::Output<ov::Node> const_i64_vec(const std::vector<int64_t>& values);
     ov::Output<ov::Node> const_i32_vec(const std::vector<int32_t>& values);
 
-    /// Core whose extensions provide the operations created through ov::create_op by the graph builders (the ve1
-    /// operations of the runtime extension). Not owned; must outlive the graph build.
-    void set_core(const ov::Core* core) {
-        core_ = core;
-    }
-    const ov::Core* core() const {
-        return core_;
-    }
-
 private:
-    const ov::Core* core_ = nullptr;
     std::unordered_map<float, ov::Output<ov::Node>> f32_cache_;
     std::unordered_map<int64_t, ov::Output<ov::Node>> i64_cache_;
     std::unordered_map<int32_t, ov::Output<ov::Node>> i32_cache_;

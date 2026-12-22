@@ -4,7 +4,7 @@
 GenAI core API. The first task is FlashVSR video super resolution (`video_super_resolution`).
 
 ```cpp
-ov::genai::add_extension("<ov>/openvino_extensions/libopenvino_runtime_extension.so");  // ve1 ops + GPU kernels
+ov::genai::add_extension("<ov>/runtime/lib/intel64/libopenvino_runtime_extension.so");  // ve1 ops + GPU kernels
 ov::genai::add_extension("<genai>/libopenvino_genai_extension.so");
 ov::genai::GenericPipeline pipe("/models/flashvsr_v1_1_tiny", "GPU", {{"cache_dir", "./ov_cache"}});
 auto out = pipe.generate({{"video", u8_tensor_FHW3}, {"seed", 0}, {"video_streamer", on_chunk}});

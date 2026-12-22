@@ -115,7 +115,6 @@ void save_ir(const std::shared_ptr<ov::Model>& model, const fs::path& xml_path, 
 }  // namespace
 
 void run_flashvsr_conversion(const FlashvsrExportPlan& plan,
-                             ov::Core& core,
                              const fs::path& model_dir,
                              const fs::path& output_dir) {
     OPENVINO_ASSERT(models::is_original_checkpoint_layout(model_dir),
@@ -163,9 +162,6 @@ void run_flashvsr_conversion(const FlashvsrExportPlan& plan,
     fs::create_directories(output_dir);
     const bool fp16_weights = options.weight_precision == "fp16";
 
-    // The ve1 operations (BlockSparseAttention, DraftBlockMask) are created from the extensions of `core`, i.e. the
-    // OpenVINO runtime extension libraries that were loaded with --extension.
-
     const auto convert = [&](std::string_view stem, const auto& build) {
         PIPELINE_INFO("FlashVSR conversion: building %s", std::string(stem).c_str());
         // A fresh finalizer per IR: its cache (and every Constant only it holds) is released with this scope.
@@ -185,7 +181,7 @@ void run_flashvsr_conversion(const FlashvsrExportPlan& plan,
         // ONE graph serves the first-chunk (f=6) and the steady-state (f=2) shapes: `f` is a dynamic axis and the
         // per-layer windowed KV cache is a parameter bound by the runtime.
         return models::create_flashvsr_dit_model(
-            *cfg, source, finalizer, core, hparams, kNominalHeight, kNominalWidth);
+            *cfg, source, finalizer, hparams, kNominalHeight, kNominalWidth);
     });
     convert(models::kFlashvsrIrStemTcDecoder, [&](weights::WeightFinalizer& finalizer) {
         MapWeightSource source(models::load_flashvsr_original_tc_decoder_weights(model_dir));

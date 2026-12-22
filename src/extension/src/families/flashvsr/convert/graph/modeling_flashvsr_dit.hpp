@@ -552,7 +552,6 @@ OV_PIPELINE_MODELING_API std::shared_ptr<ov::Model> create_flashvsr_dit_model(
     const FlashvsrConfig& cfg,
     ov::pipeline::modeling::weights::WeightSource& source,
     ov::pipeline::modeling::weights::WeightFinalizer& finalizer,
-    const ov::Core& core,  // creates the ve1 operations (BlockSparseAttention, DraftBlockMask)
     const FlashvsrDitHParams& hparams,
     int64_t video_height = 128,
     int64_t video_width = 128);

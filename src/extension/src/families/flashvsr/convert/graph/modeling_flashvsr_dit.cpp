@@ -36,6 +36,7 @@
 #include "families/flashvsr/runtime/modeling_flashvsr_dynamic_block_mask.hpp"
 #include "families/flashvsr/convert/graph/modeling_flashvsr_rope.hpp"
 #include "families/flashvsr/convert/graph/ve1_ops.hpp"
+#include <openvino/extension/dev/ops/ve1/block_sparse_attention.hpp>
 #include "modeling/ops/llm.hpp"
 #include "modeling/ops/nn.hpp"
 #include "modeling/ops/ops.hpp"
@@ -717,7 +718,7 @@ FlashvsrSelfAttention::Output FlashvsrSelfAttention::forward_dynamic_hw(const Te
 // below) -- safe to reshape there because `DraftBlockMask` is a read-only consumer (no write-back
 // correctness depends on it). `cache_precision == Int8`: the Parameter is u8, BY_TOKEN affine,
 // `head_dim_` widened by a packed f16 scale + f16 zero-point per (token, kv_head) entry (see
-// `ve1_packed_cache_last_dim()`, the single source of
+// `ve1::BlockSparseAttention::get_packed_cache_last_dim()`, the single source of
 // truth for the widened width), appended by the GPU kernel's own write-back -- the newly-computed
 // "cur" K/V stay plain f16 in both modes, see the `BlockSparseAttention` construction site below.
 // In this mode the reshape-is-safe argument above no longer holds: once scale/zp live inside the
@@ -958,8 +959,7 @@ FlashvsrSelfAttention::Output FlashvsrSelfAttention::forward_dynamic_fhw(const T
                 cache_precision == FlashvsrCachePrecision::Fp16 ? flat_cache_k.output() : pre_cache_k.output();
             auto k_cur_static = reorder_k_cur.reshape({-1, block_s, dim_});
             auto q_w_f16 = ops::convert(q_w, ov::element::f16);
-            base_blockmask = Tensor(create_ve1_draft_block_mask(*op_ctx,
-                                                                q_w_f16.output(),
+            base_blockmask = Tensor(create_ve1_draft_block_mask(q_w_f16.output(),
                                                                 k_ring_windows,
                                                                 k_cur_static.output(),
                                                                 local_mask->output(),
@@ -1022,8 +1022,7 @@ FlashvsrSelfAttention::Output FlashvsrSelfAttention::forward_dynamic_fhw(const T
         // node that could be dead-code-eliminated; it is internal plumbing of this one
         // `BlockSparseAttention` op, which already has a genuine, non-orphaned output (this chunk's
         // attention result).
-        Tensor attn_f16(create_ve1_block_sparse_attention(*op_ctx,
-                                                          q_f16.output(),
+        Tensor attn_f16(create_ve1_block_sparse_attention(q_f16.output(),
                                                           pre_cache_k.output(),
                                                           pre_cache_v.output(),
                                                           k_bsa_cur.output(),
@@ -1355,7 +1354,6 @@ private:
 std::shared_ptr<ov::Model> create_flashvsr_dit_model(const FlashvsrConfig& cfg_in,
                                                      ov::pipeline::modeling::weights::WeightSource& source,
                                                      ov::pipeline::modeling::weights::WeightFinalizer& finalizer,
-                                                     const ov::Core& core,
                                                      const FlashvsrDitHParams& hparams,
                                                      int64_t video_height,
                                                      int64_t video_width) {
@@ -1391,7 +1389,6 @@ std::shared_ptr<ov::Model> create_flashvsr_dit_model(const FlashvsrConfig& cfg_i
                                                                                         : "by_token");
 
     BuilderContext ctx;
-    ctx.op_context().set_core(&core);
     FlashvsrDenoiserModule root(ctx, cfg.dit);
 
     // This root is anonymous (`Module("", ctx)`, mirroring `MiniCPMTTSDiTModule`), so most children's
@@ -1564,9 +1561,9 @@ std::shared_ptr<ov::Model> create_flashvsr_dit_model(const FlashvsrConfig& cfg_i
                         "flashvsr: BY_CHANNEL int8 key cache requires head_dim to be a multiple of 4, got ",
                         head_dim);
         const int64_t cache_head_dim_k =
-            ve1_packed_cache_last_dim(head_dim, int8_cache, key_by_channel);
+            ov::op::extension::ve1::BlockSparseAttention::get_packed_cache_last_dim(head_dim, int8_cache, key_by_channel);
         const int64_t cache_head_dim_v =
-            ve1_packed_cache_last_dim(head_dim, int8_cache, false);
+            ov::op::extension::ve1::BlockSparseAttention::get_packed_cache_last_dim(head_dim, int8_cache, false);
         const ov::element::Type cache_elem_type = int8_cache ? ov::element::u8 : ov::element::f16;
         Tensor pre_k =
             ctx.parameter(ck_name, cache_elem_type, ov::PartialShape{1, -1, cfg.dit.num_heads, cache_head_dim_k});

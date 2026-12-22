@@ -9,7 +9,7 @@ is the extension library `libopenvino_genai_extension.so`, its engine, families 
 - G4: the extension never links `libopenvino_genai`; it may include only the SPI header, `generic_pipeline.hpp`
   and `streamer_base.hpp` (header-only use). Link must pass `--no-undefined`. `NEEDED`: OpenVINO, TBB, system libs.
 - G5: the only exported symbol is `ov_genai_query_extension`.
-- G6: OV extension ops are created only through IR or `ov::create_op`.
+- G6: OV extension ops are created only through IR or the developer API classes (`openvino/extension/dev/ops/ve1`).
 - G8: a new family only adds `src/families/<name>/`, a row in `families.yaml`, docs and tests. Engine, entry and other
   families never include a family directory (except `families/family_registry.hpp`).
 - G10: no global mutable state; never call `set_property` on the host `ov::Core` (it is process wide). Cache dirs and
@@ -64,7 +64,7 @@ none yet.
    model directory. There is no consistency check against any other repository.
 5. A family with a converter (`converter:` other than `none` in `families.yaml`, plus `model_types`) defines
    `ov::AnyMap export_model_<name>(ov::Core& core, const ov::AnyMap& request)` (see `families/flashvsr/convert/export_model.cpp`;
-   `core` is the host Core with the loaded OpenVINO runtime extensions, e.g. for `ov::create_op` of the `ve1` operations) and
+   `core` is the host Core with the loaded OpenVINO runtime extensions) and
    lists its sources in `family.cmake` inside `if(GENAI_EXT_WITH_CONVERTER)`: the converter needs OpenVINO developer headers
    (`-DGENAI_EXT_OV_SOURCE_DIR=<OpenVINO source tree>`, see `cmake/converter.cmake`); without them it is not built and the
    extension does not declare `ModelExporter`. Graph builders share the runtime headers of the family (constants, IO names)

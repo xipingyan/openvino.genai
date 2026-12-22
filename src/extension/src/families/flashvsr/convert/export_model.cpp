@@ -15,7 +15,7 @@ namespace pipeline {
 namespace ext {
 
 /// spi::IModelExporter::export_model of the flashvsr family (see families.yaml `converter:`).
-ov::AnyMap export_model_flashvsr(ov::Core& core, const ov::AnyMap& request) {
+ov::AnyMap export_model_flashvsr(ov::Core& /*core*/, const ov::AnyMap& request) {
     // Everything that can be rejected is rejected before a weight is read.
     const FlashvsrExportPlan plan = plan_flashvsr_export(request);
     ov::AnyMap report = flashvsr_export_report(plan);
@@ -29,7 +29,7 @@ ov::AnyMap export_model_flashvsr(ov::Core& core, const ov::AnyMap& request) {
                     "FlashVSR models are converted from a local directory with the original FlashVSR v1.1 checkpoint, '",
                     model_dir.string(),
                     "' is not a directory");
-    run_flashvsr_conversion(plan, core, model_dir, output_dir);
+    run_flashvsr_conversion(plan, model_dir, output_dir);
     return report;
 }
 
