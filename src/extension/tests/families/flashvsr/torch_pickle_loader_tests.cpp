@@ -701,6 +701,88 @@ TEST_F(TorchPickleLoaderTest, RejectsAppendsOnNonList) {
     expect_pickle_rejected(pkl("}(Ne."), "not a list");
 }
 
+// Every opcode stream below is written byte by byte: `"\x85e"` would make C++ read one (out of range) hex escape instead
+// of TUPLE1 followed by APPENDS.
+std::string byte(char op) {
+    return std::string(1, op);
+}
+
+TEST_F(TorchPickleLoaderTest, RejectsSelfReferentialAppend) {
+    // `] q\x00 ( h\x00 e .`: an empty list, memoized as key 0, then `h0` pushes that same list again and `e` appends it
+    // to itself. The result is a one-node cycle: releasing it walks the container's children forever.
+    expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + "(h" + byte('\0') + "e."), "APPENDS");
+    expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + "(h" + byte('\0') + "h" + byte('\0') + "e."), "APPENDS");
+    // Reached through a nested container: `] q\x00 ( ] h\x00 h\x00 e` -- the outer list L1 holds L0 (a child of L0), and
+    // L1 then pushes L0 again to append it to itself. The identity test sees the same node twice, so the cycle is refused
+    // before it exists.
+    expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + "(]h" + byte('\0') + "h" + byte('\0') + "e."), "APPENDS");
+    // The same shape through a tuple: `] q\x00 ( h\x00 \x85 e` appends `(L0,)` to L0 -- a child of that tuple is the
+    // list itself. The tuple is built fresh, so only the transitive walk (`reaches`) can see it.
+    expect_pickle_rejected(
+        pkl(std::string("]q") + byte('\0') + "(h" + byte('\0') + byte('\x85') + "e."),
+        "APPENDS");
+    // SETITEMS is the dict spelling: `} q\x00 ( ... u .` inserts the dict as its own key and/or as its own value.
+    expect_pickle_rejected(pkl(std::string("}q") + byte('\0') + "(h" + byte('\0') + "h" + byte('\0') + "u."), "SETITEMS");
+    expect_pickle_rejected(pkl(std::string("}q") + byte('\0') + "(h" + byte('\0') + "Nh" + byte('\0') + "u."), "SETITEMS");
+    // A list that hangs off a tuple: `] q\x00 \x85 q\x01 ( h\x01 e .` -- memo 1 is the tuple `(list,)`, and appending to
+    // it is refused because it is a tuple, not a list. `\x87 (TUPLE3)` supplies the list target for the next case.
+    expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + byte('\x85') + "q" + byte('\x01') + "(h" + byte('\x01') +
+                               "e."),
+                           "not a list");
+}
+
+TEST_F(TorchPickleLoaderTest, RejectsMemoMutatedNestingChain) {
+    // The shape the seal is there for: one memo entry per level, each level a container that already holds the previous
+    // one. `] q\x00` builds list L0; `h0 ( h0 e` then pushes L0 onto L0's own list. Written repeatedly, each step passes
+    // the depth cap because the mutation of a value the memo hands out twice is measured only once.
+    std::string chain = std::string("]q") + byte('\0');
+    for (int k = 1; k <= 200; ++k) {
+        chain += "(h";  // MARK, push the container built so far
+        chain += byte('\0');
+        chain += "e";   // APPENDS into it: the list grows by itself
+        chain += "q";   // BINPUT: memoize the result as the next store under key 0
+        chain += byte('\0');
+    }
+    chain += ".";
+    expect_pickle_rejected(pkl(chain), "APPENDS");
+
+    // The same chain through tuples, which is what the memo hands back when a stream nests `(child,)` per level and then
+    // re-parents the inner node: the first mutation already targets a sealed value.
+    std::string tuple_chain;
+    for (int k = 0; k < 40; ++k) {
+        tuple_chain += "](";   // list, MARK
+        tuple_chain += "h";    // push the previous level
+        tuple_chain += byte('0' + (k % 8));
+        tuple_chain += "e";    // APPENDS
+        tuple_chain += "q";
+        tuple_chain += byte('0' + (k % 8));
+    }
+    tuple_chain += ".";
+    expect_pickle_rejected(pkl(tuple_chain), "memo miss");
+
+    // SETITEMS on a dict that is already a child of another container: `( } ( h\x00 N u .` inserts the dict into a dict
+    // that the memo already returned once.
+    std::string dict_chain = "(}(";
+    dict_chain += "h";  // memo 0: the dict below
+    dict_chain += byte('\0');
+    dict_chain += "Nu.";  // SETITEMS with one key/value pair
+    expect_pickle_rejected(pkl(dict_chain), "memo miss");
+}
+
+// A cycle-free but memo-mutated stream must still parse: the seal rejects a mutation of a value that already hangs off
+// another container, never a plain APPENDS that repeats after the same list was filled in one step.
+TEST_F(TorchPickleLoaderTest, AcceptsRepeatedAppendsOnAnUnsealedList) {
+    std::string body = pkl("](");           // list, MARK
+    body += "(X" + binunicode_len(1) + "a";  // MARK, key "a"
+    body += "e";                            // APPENDS: ["a"]
+    body += "(";                            // MARK
+    body += "X" + binunicode_len(1) + "b";
+    body += "e";  // APPENDS: ["a", "b"] -- the same list, still unsealed, grown twice
+    body += ".";
+    // The root is a list: the loader reports the wrong root shape, which proves the stream was fully parsed.
+    expect_pickle_rejected(body, "expected the archive root to be a state_dict");
+}
+
 TEST_F(TorchPickleLoaderTest, RejectsReduceWithoutArguments) {
     // REDUCE with an empty stack, and with a non-global callable.
     expect_pickle_rejected(pkl("R."), "stack underflow");

@@ -94,11 +94,13 @@ target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/s
 # the installed layout. On ELF linkers the default --as-needed drops a library that no object refers to: with
 # GENAI_EXT_WITH_CONVERTER=OFF nothing references a ve1 symbol any more, so the library would vanish from DT_NEEDED and
 # the manifest would announce a library the host cannot see. The --no-as-needed group pins it.
+# --push-state/--pop-state restore the linker's previous --as-needed setting, so the libraries linked after this one keep
+# the default behaviour; a bare "-Wl,--as-needed" would silently force it on whatever the link line appends later.
 # The flags are raw driver options ('-Wl,'), not 'LINKER:' items: target_link_libraries() has no LINKER: prefix (CMake
 # would emit '-lLINKER:--no-as-needed'), and order matters -- they must bracket the library on the link line.
 if(LINUX)
     target_link_libraries(openvino_genai_extension PRIVATE
-        "-Wl,--no-as-needed" openvino::runtime::extension "-Wl,--as-needed")
+        "-Wl,--push-state,--no-as-needed" openvino::runtime::extension "-Wl,--pop-state")
 else()
     target_link_libraries(openvino_genai_extension PRIVATE openvino::runtime::extension)
 endif()
