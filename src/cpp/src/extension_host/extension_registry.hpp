@@ -74,6 +74,9 @@ public:
                                            const ov::AnyMap& options,
                                            bool dry_run);
 
+    /** The `model_type`s declared by the loaded extensions, sorted and without duplicates (diagnostics only). */
+    std::vector<std::string> declared_model_types();
+
 private:
     ExtensionRegistry() = default;
 

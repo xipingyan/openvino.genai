@@ -76,6 +76,10 @@ class ExportTestBase(unittest.TestCase):
             config = json.loads((self.checkpoint / "config.json").read_text())
         return extension_export.export_with_extensions(parser, args, config)
 
+    def staging_dirs(self):
+        """The staging directories genai-cli created next to the output (unique names, removed again on failure)."""
+        return sorted(p.name for p in self.root.glob("out.tmp-*"))
+
     def rejected(self, *argv):
         """The usage error message of an export the extension rejects."""
         stderr = io.StringIO()
@@ -84,6 +88,7 @@ class ExportTestBase(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         self.assertFalse(self.output.exists())
         self.assertFalse((self.root / "out.tmp").exists())
+        self.assertEqual(self.staging_dirs(), [])  # the staging directory of the failed run is gone
         return stderr.getvalue()
 
 
@@ -96,10 +101,40 @@ class MockExtensionExportTest(ExportTestBase):
         self.assertTrue((self.output / "small.xml").is_file())
         self.assertFalse((self.root / "out.tmp").exists())
 
-    def test_other_model_types_are_left_to_genai_cli(self):
+    def test_no_extension_given_leaves_the_model_to_genai_cli(self):
+        """Without --extension genai-cli never asks the host: export_with_extensions returns None (the caller converts)."""
         self.checkpoint_with("llama")
-        self.assertIsNone(self.export())
+        parser, args = self.args()
+        args.extension = None
+        self.assertIsNone(extension_export.export_with_extensions(parser, args, {"model_type": "llama"}))
         self.assertFalse(self.output.exists())
+
+    def test_no_matching_exporter_is_a_usage_error_listing_the_declared_model_types(self):
+        """GA-9: an explicit --extension with 0 matching exporters fails (code 2) instead of falling back to optimum-cli."""
+        self.checkpoint_with("llama")
+        message = self.rejected()  # no callback: bare --extension still reaches export_with_extensions
+        self.assertIn("no loaded extension converts `llama` models", message)
+        self.assertIn("mock_model", message)  # the model types the loaded extensions declare
+        # The declared types are process-wide (FlashvsrOptionsTest loads the extension of this process too), so no
+        # assertion on an absent type: only the reported model_type itself must be listed as unclaimed.
+        self.assertNotIn("converts `flashvsr` models", message)
+
+    def test_main_does_not_fall_back_to_optimum_cli_for_an_unclaimed_model_type(self):
+        """--extension is an explicit request: genai-cli exits 2 before optimum-cli is even considered."""
+        self.checkpoint_with("llama")
+        argv = ["export", "-m", str(self.checkpoint), "--extension", MOCK_EXPORTER, str(self.output)]
+        fallback = mock.patch.object(cli_main, "_export_openvino", side_effect=AssertionError("optimum-cli"))
+        with fallback as optimum, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            cli_main.main(argv)
+        self.assertEqual(error.exception.code, 2)
+        optimum.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_checkpoint_without_model_type_is_a_usage_error(self):
+        """A checkpoint whose config.json has no model_type can never be claimed: --extension must not fall back."""
+        (self.checkpoint / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"]}))
+        message = self.rejected()
+        self.assertIn("has no model_type", message)
 
     def test_failed_conversion_returns_1_and_leaves_nothing(self):
         self.checkpoint_with("mock_model")
@@ -148,7 +183,11 @@ class MockExtensionExportTest(ExportTestBase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.export("--weight-format", "int8"), 0)
         self.assertEqual([names for names, _ in calls], [["dit"]])
-        self.assertEqual(calls[0][1], self.root / "out.tmp")  # compressed in the staging directory, before the move
+        # Compressed in the staging directory, before the move. The directory is unique (tempfile.mkdtemp), never the
+        # fixed "<output>.tmp" name a previous or concurrent run may own.
+        self.assertEqual(calls[0][1].parent, self.root)
+        self.assertTrue(calls[0][1].name.startswith("out.tmp-"), calls[0][1])
+        self.assertNotEqual(calls[0][1], self.root / "out.tmp")
 
     def test_main_converts_before_the_export_requirements_are_checked(self):
         self.checkpoint_with("mock_model")
@@ -159,6 +198,83 @@ class MockExtensionExportTest(ExportTestBase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(cli_main.main(argv), 0)
         self.assertTrue((self.output / "dit.xml").is_file())
+
+    def test_preexisting_tmp_directory_is_not_touched(self):
+        """GA-13: a "<output>.tmp" that existed before the export belongs to whoever made it: never removed, never reused."""
+        self.checkpoint_with("mock_model")
+        staging_left = self.root / "out.tmp"
+        staging_left.mkdir()
+        (staging_left / "keep.txt").write_text("not ours")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.export(), 0)
+        self.assertEqual((staging_left / "keep.txt").read_text(), "not ours")
+        self.assertEqual(sorted(p.name for p in staging_left.iterdir()), ["keep.txt"])
+        self.assertTrue((self.output / "dit.xml").is_file())
+        # The export created its own staging directory and moved it into place: nothing of it is left behind.
+        self.assertEqual(self.staging_dirs(), [])
+
+    def test_preexisting_tmp_directory_is_not_touched_by_a_failing_export(self):
+        """The same protection on the failure path, where the cleanup of a "<output>.tmp" used to rmtree the user's data."""
+        self.checkpoint_with("mock_model")
+        staging_left = self.root / "out.tmp"
+        staging_left.mkdir()
+        (staging_left / "keep.txt").write_text("not ours")
+        options = {"fail_after_write": True}
+        with mock.patch.object(extension_export, "_user_options", return_value=options), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.export(), 1)
+        self.assertEqual((staging_left / "keep.txt").read_text(), "not ours")
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.staging_dirs(), [])
+
+    def test_missing_nncf_fails_before_the_export_runs(self):
+        """GA-13: a compression the extension asks for needs nncf; checked on the dry run, before minutes of conversion."""
+        self.checkpoint_with("mock_model")
+        calls = []
+
+        def host_export(*args):
+            calls.append(args)
+            if len(args) == 5:  # the dry run (options, dry_run=True)
+                return {"submodels": [{"name": "dit", "file": "dit.xml",
+                                       "compression": {"mode": "int8_asym", "ratio": 1.0, "group_size": -1}}]}
+            raise AssertionError("the conversion must not start")
+
+        with mock.patch.object(extension_export, "_host") as host_module, \
+                mock.patch.object(extension_export.importlib.util, "find_spec", return_value=None):
+            host_module.return_value = types.SimpleNamespace(add_extension=lambda library: None,
+                                                            export_model_with_extensions=host_export)
+            with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                self.export()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("needs nncf", stderr.getvalue())
+        self.assertEqual(len(calls), 1)  # only the dry run ran
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.staging_dirs(), [])
+
+    def test_compression_with_nncf_installed_proceeds(self):
+        """The dependency check only reports what is missing: with nncf installed the export runs and compresses."""
+        self.checkpoint_with("mock_model")
+        calls = []
+
+        def fake_compress(report, bundle):
+            calls.append([s["name"] for s in report["submodels"] if "compression" in s])
+
+        with mock.patch.object(extension_export.importlib.util, "find_spec", return_value=object()), \
+                mock.patch.object(extension_export, "_compress_submodels", side_effect=fake_compress), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.export("--weight-format", "int8"), 0)
+        self.assertEqual(calls, [["dit"]])
+
+    def test_non_export_options_are_not_forwarded_to_the_extension(self):
+        """GA-13: cache_dir / task / library configure genai-cli, not the extension conversion."""
+        parser, args = self.args("--cache_dir", str(self.root / "hub"), "--task", "text-generation",
+                                 "--library", "transformers")
+        options = extension_export._user_options(parser, args)
+        for key in ("cache_dir", "task", "library", "extension", "model", "output", "command"):
+            self.assertNotIn(key, options)
+        self.assertEqual(options, {})  # nothing the user set: every option left default
+        parser, args = self.args("--weight-format", "int8")
+        self.assertEqual(extension_export._user_options(parser, args), {"weight_format": "int8"})
 
     def test_openvino_exception_prefixes_are_removed(self):
         error = RuntimeError("GenAI extension '/x.so': Exception from /src/a.cpp:16:\nCheck 'a == b' failed at /src/b.cpp:62: "
@@ -277,12 +393,18 @@ class FlashvsrOptionsTest(ExportTestBase):
             (("--weight-format", "int8", "--awq"), "data aware"),
             (("--quant-mode", "int8"), "data aware"),
             (("--weight-format", "int8", "--dataset", "wikitext2"), "data aware"),
-            (("--task", "text-generation"), "video-super-resolution"),
             (("--pad-token-id", "1"), "--pad-token-id is not supported"),
             (("--disable-stateful",), "--disable-stateful is not supported"),
         ):
             with self.subTest(argv=argv):
                 self.assertIn(message, self.rejected(*argv))
+
+    def test_task_option_is_not_forwarded(self):
+        """`task` configures optimum-intel, not the extension conversion: FlashVSR derives the task from its own model
+        type and accepts only its dry run, whatever `--task` says."""
+        self.checkpoint_with("flashvsr")
+        plan = self.plan("--task", "text-generation")
+        self.assertTrue(plan["submodels"])  # the extension converted the checkpoint: it never saw --task
 
 
 @unittest.skipIf(WITH_CONVERTER, "the extension is built with the model converter")

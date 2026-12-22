@@ -129,10 +129,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.extension:
         # Models of the loaded GenAI extensions are converted by them, without the requirements of genai-cli below.
+        # `--extension` is explicit: export_with_extensions() exits with code 2 when no loaded extension converts the
+        # model instead of silently falling back to optimum-intel.
         try:
             extension_config = _read_model_config(args.model, args.cache_dir)
         except ImportError:  # huggingface_hub is missing: the model is not a local checkpoint
-            extension_config = None
+            parser.error(
+                "--extension converts a local checkpoint with the extension, but huggingface_hub is not installed: "
+                "pip install openvino-genai[export], or drop --extension"
+            )
         exit_code = export_with_extensions(parser, args, extension_config)
         if exit_code is not None:
             return exit_code

@@ -32,6 +32,10 @@ std::optional<ov::AnyMap> export_model_with_extensions(const std::string& model_
     return detail::ExtensionRegistry::instance().export_model(model_type, model_dir, output_dir, options, dry_run);
 }
 
+std::vector<std::string> declared_model_types() {
+    return detail::ExtensionRegistry::instance().declared_model_types();
+}
+
 }  // namespace dev
 }  // namespace genai
 }  // namespace ov

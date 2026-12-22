@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -39,12 +40,57 @@ std::string mock_path(const std::string& name) {
     return std::string(MOCK_EXT_DIR) + "/" + name + MOCK_EXT_SUFFIX;
 }
 
+/// Directory of the mock extension libraries: the loader searches it when it is given a bare library name.
+std::string mock_dir() {
+    return MOCK_EXT_DIR;
+}
+
+/// Bare library name of a mock, the way a user passes a library found through RPATH / LD_LIBRARY_PATH / PATH.
+std::string mock_bare_name(const std::string& name) {
+    return name + MOCK_EXT_SUFFIX;
+}
+
+/// Sets / restores one environment variable for the lifetime of the object (the loader reads LD_LIBRARY_PATH / PATH at
+/// the first dlopen / LoadLibraryW that needs the search path, so it must be set before the load under test).
+class ScopedPathEnv {
+public:
+    ScopedPathEnv(const char* name, const std::string& value) : m_name(name) {
+        const char* previous = std::getenv(name);
+        m_had_previous = previous != nullptr;
+        m_previous = previous ? previous : "";
+#ifdef _WIN32
+        _putenv_s(name, value.c_str());
+#else
+        ::setenv(name, value.c_str(), 1);
+#endif
+    }
+    ~ScopedPathEnv() {
+#ifdef _WIN32
+        _putenv_s(m_name.c_str(), m_had_previous ? m_previous.c_str() : "");
+#else
+        if (m_had_previous) {
+            ::setenv(m_name.c_str(), m_previous.c_str(), 1);
+        } else {
+            ::unsetenv(m_name.c_str());
+        }
+#endif
+    }
+    ScopedPathEnv(const ScopedPathEnv&) = delete;
+    ScopedPathEnv& operator=(const ScopedPathEnv&) = delete;
+
+private:
+    std::string m_name;
+    std::string m_previous;
+    bool m_had_previous = false;
+};
+
 // Creates a model directory whose openvino_genai_pipeline.json names the task of `marker` ("" = no JSON file).
 std::filesystem::path make_model_dir(const std::string& name, const std::string& marker) {
     static const auto root = std::filesystem::temp_directory_path() /
                              ("genai_ext_host_tests_" + std::to_string(current_process_id()));
     static const std::map<std::string, std::string> tasks = {{"echo.marker", "ext_echo"},
                                                               {"echo2.marker", "ext_echo2"},
+                                                              {"echo3.marker", "ext_echo3"},
                                                               {"dual.marker", "ext_dual"}};
     auto dir = root / name;
     std::filesystem::create_directories(dir);
@@ -82,6 +128,82 @@ protected:
 TEST_F(HostExtensionTest, AddExtensionIsIdempotent) {
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok")));
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok")));
+}
+
+#ifndef _WIN32
+// Unix only: dlopen() has a search path an env variable can extend without touching the loader's cache.
+TEST_F(HostExtensionTest, BareLibraryNameIsResolvedThroughLD_LIBRARY_PATH) {
+    // mock_ok is already registered by SetUpTestSuite through its full path: the bare name must be a no-op, not a
+    // second registration of the same file.
+    ScopedPathEnv library_path("LD_LIBRARY_PATH", mock_dir());
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_bare_name("mock_ok")));
+    // Still exactly one registration: the duplicate task of a second load would be rejected.
+    auto dir = make_model_dir("bare_idempotent", "echo.marker");
+    EXPECT_EQ(ov::genai::dev::GenericPipeline(dir, "CPU").task_type(), "ext_echo");
+}
+#endif
+
+TEST_F(HostExtensionTest, BareLibraryNameInCurrentDirectoryIsDeduplicatedWithTheFullPath) {
+    // A bare name of a file in the current directory: the load path is the loader's own (`dlopen("mock_ok3.so")` /
+    // `LoadLibraryW`), and the dedup key must be the canonical file the loader opened, so that the full path of the
+    // same file does not register the extension twice.
+    const auto cwd = std::filesystem::current_path();
+    std::filesystem::current_path(mock_dir());
+    auto restore = [&cwd] {
+        std::filesystem::current_path(cwd);
+    };
+    const std::string bare = mock_bare_name("mock_ok3");
+    try {
+        EXPECT_NO_THROW(ov::genai::dev::add_extension(bare));
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+
+    // Same file, full path: one registration per file. A second registration would trip the duplicate task check.
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok3")));
+    auto dir = make_model_dir("bare_cwd", "echo3.marker");
+    EXPECT_EQ(ov::genai::dev::GenericPipeline(dir, "CPU").task_type(), "ext_echo3");
+}
+
+#ifndef _WIN32
+// GA-4. Every other bare-name case either finds the mock in the current directory or resolves a library that is already
+// registered. This one runs in its own process (CTest ENVIRONMENT, src/extension_sdk/tests/CMakeLists.txt) whose
+// LD_LIBRARY_PATH names the fixture directory, so the first load of "mock_ok3.so" is a genuine loader search path lookup
+// of a file that is NOT in the current directory: only the path the loader reports, not the input string, can be the
+// dedup key. The full path of the same file must then be a no-op, and its task must be served exactly once.
+TEST_F(HostExtensionTest, BareLibraryNameIsResolvedThroughTheSearchPathAndDeduplicatedWithTheFullPath) {
+    const char* search_path = std::getenv("LD_LIBRARY_PATH");
+    if (search_path == nullptr || std::string(search_path).find(mock_dir()) == std::string::npos) {
+        GTEST_SKIP() << "run through CTest: this case needs LD_LIBRARY_PATH=" << mock_dir()
+                     << " at process startup";
+    }
+    // otherwise a file in the current directory would shadow the search path
+    ASSERT_NE(std::filesystem::current_path(), std::filesystem::path(mock_dir()));
+    ASSERT_FALSE(std::filesystem::exists(mock_bare_name("mock_ok3"))) << "the current directory holds the mock";
+
+    // Nothing has loaded mock_ok3 in this process yet: the bare name is the first load and only the loader's search path
+    // can find it. A dedup key taken from the input string would not match the full path below.
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_bare_name("mock_ok3")));
+    auto dir = make_model_dir("bare_search_path", "echo3.marker");
+    EXPECT_EQ(ov::genai::dev::GenericPipeline(dir, "CPU").task_type(), "ext_echo3");
+
+    // The same file by its full path: one registration per file. A second registration would trip the duplicate task
+    // check of add_library.
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok3")));
+    EXPECT_EQ(ov::genai::dev::GenericPipeline(dir, "CPU").task_type(), "ext_echo3");
+}
+#endif
+
+TEST_F(HostExtensionTest, BareLibraryNameThatTheLoaderCanNotFindIsReported) {
+    // No directory separator and no such file: the bare name goes to the loader as is (system search), which fails
+    // with the library name in its diagnostic.
+    auto msg = error_of([] {
+        ov::genai::dev::add_extension(std::filesystem::path("libnothing_is_here.so"));
+    });
+    EXPECT_NE(msg.find("Cannot load extension library"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("libnothing_is_here.so"), std::string::npos) << msg;
 }
 
 TEST_F(HostExtensionTest, LibraryWithoutEntryIsRejected) {
@@ -500,6 +622,22 @@ TEST_F(HostExtensionTest, ExportIsNulloptForModelTypesNoExtensionDeclares) {
     // Neither mock_ok (no ModelExporter capability, an optional capability) nor any other loaded extension
     // declares "llama": the caller converts the model itself.
     EXPECT_FALSE(ov::genai::dev::export_model_with_extensions("llama", "/model", "/out").has_value());
+}
+
+TEST_F(HostExtensionTest, DeclaredModelTypesListsTheLoadedExporters) {
+    // mock_exporter declares exactly one model type; the accessor is scoped to the extensions loaded in this process, so
+    // it never reports a type no exporter of this test declares (other tests load mock_exporter too: same library, one
+    // registration).
+    ov::genai::dev::add_extension(mock_path("mock_exporter"));
+    const auto types = ov::genai::dev::declared_model_types();
+    EXPECT_EQ(std::find(types.begin(), types.end(), "mock_model") != types.end(), true) << [&types] {
+        std::string joined;
+        for (const auto& type : types) joined += type + " ";
+        return joined;
+    }();
+    // Sorted and without duplicates (add_library rejects a model type declared twice, so this is the extension list).
+    EXPECT_TRUE(std::is_sorted(types.begin(), types.end()));
+    EXPECT_EQ(std::adjacent_find(types.begin(), types.end()), types.end());
 }
 
 TEST_F(HostExtensionTest, DryRunDescribesTheConversionWithoutWritingAnything) {

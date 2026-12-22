@@ -59,6 +59,19 @@ std::filesystem::path loaded_library_path(const std::string& name) {
     buffer.resize(size);
     return std::filesystem::path(buffer);
 }
+
+// Canonical path of the library `library` was loaded from; empty if Windows cannot tell.
+std::filesystem::path module_path(void* library) {
+    std::wstring buffer(32768, L'\0');
+    const DWORD size = GetModuleFileNameW(reinterpret_cast<HMODULE>(library),
+                                          buffer.data(),
+                                          static_cast<DWORD>(buffer.size()));
+    if (size == 0 || size >= buffer.size()) {
+        return {};
+    }
+    buffer.resize(size);
+    return std::filesystem::path(buffer);
+}
 #else
 void* open_library(const std::filesystem::path& path) {
     void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -94,12 +107,56 @@ std::filesystem::path loaded_library_path(const std::string& soname) {
     dlclose(handle);  // only drops the reference taken by dlopen above
     return result;
 }
+
+// Canonical path of the file `library` was loaded from. The address of a symbol this library defines maps to that file
+// through dladdr, which is the only POSIX way to learn where a bare name resolved by the loader really lives.
+std::filesystem::path module_path(void* library) {
+    void* symbol = nullptr;
+    for (const char* name : {OV_GENAI_EXTENSION_ENTRY_NAME, kOvQueryEntryName, kOvEntryName, kOvLegacyEntryName}) {
+        symbol = dlsym(library, name);
+        if (symbol != nullptr) {
+            break;
+        }
+    }
+    if (symbol == nullptr) {
+        // No entry point at all: dlopen() returned a link_map* (not a code address inside the library), which dladdr()
+        // cannot resolve, so the path stays the one the caller gave.
+        symbol = library;
+    }
+    Dl_info info{};
+    if (dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
+        return {};
+    }
+    return std::filesystem::path(info.dli_fname);
+}
 #endif
 
 std::filesystem::path canonical_path(const std::filesystem::path& path) {
     std::error_code ec;
     auto result = std::filesystem::weakly_canonical(path, ec);
     return ec ? std::filesystem::absolute(path) : result;
+}
+
+bool path_exists(const std::filesystem::path& path) {
+    std::error_code ec;
+    return std::filesystem::exists(path, ec) && !ec;
+}
+
+// A library named by a bare file name only ("libfoo.so"): no directory part, so the loader has to look it up.
+bool is_bare_name(const std::filesystem::path& path) {
+    return !path.has_parent_path();
+}
+
+// The path handed to dlopen / LoadLibraryW: the canonical file when it exists, else the input as is. A bare library
+// name that names no file in the current directory (e.g. "libfoo.so") must reach the loader unchanged so that the
+// loader's own search (LD_LIBRARY_PATH, DYLD_LIBRARY_PATH, %PATH%) finds it, as ov::detail::resolve_extension_path
+// does. weak_canonical() would otherwise turn it into a CWD anchored absolute path the loader never searches.
+std::filesystem::path resolve_library_path(const std::filesystem::path& path) {
+    if (is_bare_name(path) && !path_exists(path)) {
+        return path;
+    }
+    const std::filesystem::path absolute = canonical_path(path);
+    return path_exists(absolute) ? absolute : path;
 }
 
 // "libfoo.so.2700" -> "libfoo", "foo.dll" -> "foo"
@@ -286,14 +343,25 @@ ExtensionRegistry& ExtensionRegistry::instance() {
 }
 
 void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
-    const std::filesystem::path path = canonical_path(library_path);
+    // A path that exists on disk is canonicalized; a bare library name ("libfoo.so" found through LD_LIBRARY_PATH) is
+    // handed to the loader as is and its real location is learned from the loaded module below.
+    const std::filesystem::path requested = resolve_library_path(library_path);
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_paths.count(path)) {
+    if (m_paths.count(requested) || m_paths.count(canonical_path(requested))) {
         return;
     }
 
-    void* library = open_library(path);
+    void* library = open_library(requested);
+    // Dedup key: the file the loader actually opened, not the string the caller passed. Loading "libfoo.so" through
+    // the system search and the same file by its full path must register the extension once.
+    const std::filesystem::path path = [&] {
+        const std::filesystem::path resolved = module_path(library);
+        return resolved.empty() ? canonical_path(requested) : canonical_path(resolved);
+    }();
+    if (m_paths.count(path)) {
+        return;  // the same file was registered under its canonical path already
+    }
     void* genai_entry = find_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
     const bool ov_entry = has_ov_entry(library);
     OPENVINO_ASSERT(genai_entry != nullptr || ov_entry,
@@ -449,6 +517,17 @@ std::optional<ov::AnyMap> ExtensionRegistry::export_model(const std::string& mod
     } catch (const std::exception& e) {
         OPENVINO_THROW("GenAI extension '", owner->path.string(), "': ", e.what());
     }
+}
+
+std::vector<std::string> ExtensionRegistry::declared_model_types() {
+    std::set<std::string> types;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& extension : m_extensions) {
+            types.insert(extension->model_types.begin(), extension->model_types.end());
+        }
+    }
+    return {types.begin(), types.end()};
 }
 
 }  // namespace detail

@@ -165,6 +165,109 @@ class GenericPipelineTest(unittest.TestCase):
             pipe.generate(stream=3, video_streamer=cb)
         pipe.generate(k=1)
 
+    def test_streamer_chunk_values_are_any_to_py_converted(self):
+        """Every chunk value goes through any_to_py: nested maps, uint64, bool, str and vector<Tensor> come out as their
+        Python counterparts. The mock streams the `chunk` map unchanged, so this is the conversion of one chunk."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("chunktypes"), "CPU")
+        seen = []
+
+        def cb(chunk):
+            seen.append(chunk)
+
+        tensor = np.arange(4, dtype=np.float32).reshape(2, 2)
+        out = pipe.generate(
+            video_streamer=cb,
+            chunk={"i": 7, "u": 2**63 + 1, "f": 1.5, "b": True, "s": "txt", "t": tensor,
+                   "nested": {"deep": {"d": 2.5}}, "vm": [{"k": 1}]},
+        )
+        self.assertEqual(len(seen), 1)
+        chunk = seen[0]
+        self.assertNotIn("chunk", out)  # the template is not echoed back either
+        self.assertNotIn("video_streamer", out)  # the callback itself is never echoed back
+        self.assertEqual({k: type(v) for k, v in chunk.items() if k != "t"},
+                         {"i": int, "u": int, "f": float, "b": bool, "s": str, "nested": dict, "vm": list})
+        self.assertEqual(chunk["i"], 7)
+        self.assertEqual(chunk["u"], 2**63 + 1)  # beyond int64: the canonical uint64_t slot survives the conversion
+        self.assertEqual(chunk["f"], 1.5)
+        self.assertIs(chunk["b"], True)
+        self.assertEqual(chunk["s"], "txt")
+        self.assertIsInstance(chunk["t"], np.ndarray)  # vector<Tensor> became a list of numpy views, not a list of Any
+        self.assertEqual(chunk["t"].dtype, np.float32)
+        np.testing.assert_array_equal(chunk["t"], tensor)
+        self.assertEqual(chunk["nested"], {"deep": {"d": 2.5}})  # every nesting level went through any_to_py
+        self.assertIsInstance(chunk["nested"]["deep"], dict)
+        self.assertEqual(chunk["vm"], [{"k": 1}])
+
+    def test_streamer_callback_receives_canonical_chunk_types(self):
+        """Every key of the streamed chunk reaches the callback, the caller's own state (`end`) is not mixed into one
+        chunk value, and the pipeline stays usable afterwards."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("chunkmap"), "CPU")
+        chunks = []
+
+        def cb(chunk):
+            chunks.append(chunk)
+
+        out = pipe.generate(stream=2, video_streamer=cb, chunk={"i": 1, "nested": {"k": {"u": 7}}, "u": np.uint64(9)})
+        self.assertEqual(out["chunks_sent"], 2)
+        streamed = [c for c in chunks if "video" in c]  # the end marker carries no video tensor
+        self.assertEqual(len(streamed), 2)
+        for chunk in streamed:
+            # Every default key is still there, and every key of the template: none dropped, none invented.
+            self.assertEqual(set(chunk), {"video", "i", "nested", "u"})
+            self.assertEqual(chunk["i"], 1)
+            self.assertEqual(chunk["nested"], {"k": {"u": 7}})
+            self.assertEqual(chunk["u"], 9)
+        # The last callback of a finished stream carries the end marker alone.
+        self.assertEqual([chunk for chunk in chunks if "end" in chunk], [{"end": True}])
+        pipe.generate(make_tensor=2)  # the pipeline is still usable afterwards
+
+    def test_streamer_chunk_overrides_the_default_video_tensor(self):
+        """The default chunk is a u8 {1,1,1,2,2} tensor under "video"; keys of `chunk` replace it for streamed chunks."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("chunkvideo"), "CPU")
+        chunks = []
+
+        def cb(chunk):
+            chunks.append(chunk)
+
+        pipe.generate(stream=2, video_streamer=cb)
+        video = [c["video"] for c in chunks if "video" in c]
+        self.assertEqual(len(video), 2)
+        for chunk in video:
+            self.assertEqual(chunk.shape, (1, 1, 1, 2, 2))
+            self.assertEqual(chunk.dtype, np.uint8)
+
+        chunks.clear()
+        pipe.generate(stream=2, video_streamer=cb, chunk={"video": np.zeros((1, 3), dtype=np.int64)})
+        video = [c["video"] for c in chunks if "video" in c]
+        self.assertEqual(len(video), 2)
+        for chunk in video:
+            self.assertEqual(chunk.shape, (1, 3))
+            self.assertEqual(chunk.dtype, np.int64)
+
+    def test_uint64_and_vector_tensor_inputs(self):
+        pipe = ov_genai.dev.GenericPipeline(model_dir("u64"), "CPU")
+        big = 2**63 + 5  # does not fit int64_t: the canonical uint64_t slot
+        out = pipe.generate(u=big, vt=[np.zeros(2, dtype=np.float32), np.ones((1, 3), dtype=np.int64)])
+        self.assertEqual(out["type_of_u"], "uint64")
+        self.assertEqual(out["u"], big)
+        self.assertEqual(out["type_of_vt"], "other")  # the echo's type_name() has no vector<Tensor> slot
+        self.assertEqual(len(out["vt"]), 2)
+        self.assertTrue(all(isinstance(t, np.ndarray) for t in out["vt"]))
+        np.testing.assert_array_equal(out["vt"][0], np.zeros(2, dtype=np.float32))
+        np.testing.assert_array_equal(out["vt"][1], np.ones((1, 3), dtype=np.int64))
+
+    def test_numpy_scalar_in_a_list_is_normalized_not_a_tensor(self):
+        """np.int64 inside a list is the Python spelling of an int: the list stays a vector, not a vector<Tensor>."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("nplist"), "CPU")
+        out = pipe.generate(vi=[np.int64(1), np.int64(2)], vu=[np.uint64(3), np.uint64(4)],
+                            vf=[np.float32(1.5), np.float32(2.5)])
+        self.assertEqual(out["type_of_vi"], "vec_int64")
+        self.assertEqual(out["vi"], [1, 2])
+        self.assertEqual(out["type_of_vu"], "vec_int64")
+        self.assertEqual(out["vu"], [3, 4])  # a numpy unsigned scalar is a plain int here
+        self.assertEqual(out["type_of_vf"], "vec_double")
+        self.assertEqual(out["vf"], [1.5, 2.5])
+
     def test_generate_releases_gil(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("gil"), "CPU")
         results = []

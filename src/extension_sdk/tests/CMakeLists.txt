@@ -70,6 +70,8 @@ set_target_properties(mock_rt_ext PROPERTIES
 
 add_mock_extension(mock_ok)
 add_mock_extension(mock_ok2 DEFINITIONS MOCK_TASK="ext_echo2")
+# A second loadable extension: the bare library name / dedup tests must not share a task with a library other tests load.
+add_mock_extension(mock_ok3 DEFINITIONS MOCK_TASK="ext_echo3")
 add_mock_extension(mock_bad_spi DEFINITIONS MOCK_TASK="ext_bad_spi" MOCK_BAD_SPI)
 add_mock_extension(mock_bad_abi DEFINITIONS MOCK_TASK="ext_bad_abi" MOCK_BAD_ABI)
 add_mock_extension(mock_dup_task)                       # same task as mock_ok
@@ -97,7 +99,7 @@ if(NOT WIN32)
     target_link_options(mock_undefined_symbol PRIVATE "LINKER:--unresolved-symbols=ignore-all")
 endif()
 
-set(MOCK_TARGETS mock_ok mock_ok2 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry mock_dual mock_ov_fail
+set(MOCK_TARGETS mock_ok mock_ok2 mock_ok3 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry mock_dual mock_ov_fail
                  mock_ov_only mock_exporter mock_exporter_dup mock_rt_ext mock_dep_ok mock_dep_missing
                  mock_undefined_symbol mock_exporter_only mock_no_capability mock_ov_query_only)
 
@@ -123,6 +125,19 @@ endfunction()
 
 enable_testing()
 add_host_test(ov_genai_host_ext_tests host/host_ext_tests.cpp)
+# GA-4: the loader search path (LD_LIBRARY_PATH, read by the dynamic loader at process startup) must name the fixtures
+# in a test process of its own, before anything is loaded: the bare-name load of a mock that is not in the current
+# directory then genuinely exercises the loader search (see BareLibraryNameIsResolvedThroughTheSearchPath* in
+# host/host_ext_tests.cpp). The other cases never depend on it, so the main test keeps its inherited environment.
+if(UNIX AND NOT APPLE AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME ov_genai_host_ext_search_path_tests COMMAND ov_genai_host_ext_tests)
+    # The inherited LD_LIBRARY_PATH must survive the prepend: it carries the runtime dependencies the executable itself
+    # needs (libtbb.so.12), which a plain ENVIRONMENT would overwrite.
+    set_tests_properties(ov_genai_host_ext_search_path_tests PROPERTIES
+        ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:${MOCK_OUT_DIR}"
+        LABELS "OV_EXT")
+endif()
+
 add_host_test(ov_genai_host_ext_conflict_tests host/host_ext_conflict_tests.cpp)
 
 if(ENABLE_PYTHON AND TARGET py_openvino_genai AND Python3_EXECUTABLE)

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "openvino/core/any.hpp"
 #include "openvino/genai/visibility.hpp"
@@ -31,6 +32,12 @@ OPENVINO_GENAI_EXPORTS std::optional<ov::AnyMap> export_model_with_extensions(
     const std::filesystem::path& output_dir,
     const ov::AnyMap& options = {},
     bool dry_run = false);
+
+/**
+ * @brief Experimental. The `model_type`s declared by the GenAI extensions loaded with dev::add_extension(), sorted and
+ * without duplicates. Diagnostics only: lets a caller explain why export_model_with_extensions() returned nullopt.
+ */
+OPENVINO_GENAI_EXPORTS std::vector<std::string> declared_model_types();
 
 }  // namespace dev
 }  // namespace genai

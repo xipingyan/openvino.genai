@@ -16,16 +16,27 @@ call is the shared one of genai-cli (``WeightCompressionConfig.compress``).
 """
 
 import gc
+import importlib.util
 import os
 import re
 import shutil
 import signal
 import sys
+import tempfile
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
 
-# genai-cli's own options that are not export options of the model.
-_NOT_OPTIONS = {"command", "model", "output", "extension"}
+# genai-cli's own options that are not export options of the model: how genai-cli resolves and runs the export, never
+# something an extension converts with. They must not be forwarded as extension export kwargs.
+_NOT_OPTIONS = {
+    "command",
+    "model",
+    "output",
+    "extension",
+    "cache_dir",  # where the Hub model is downloaded; the extension only reads a local checkpoint
+    "task",  # the optimum-intel export task: the extension derives it from its own model type
+    "library",  # the transformers family optimum-intel loads the model with
+}
 
 
 def strip_extension_args(argv: list[str]) -> list[str]:
@@ -65,6 +76,38 @@ def _message(error: Exception) -> str:
     return " ".join(text.split())
 
 
+def _remove_staging(staging: Path) -> None:
+    """Removes the temporary staging directory this call created (never a pre-existing path: its name is unique)."""
+    shutil.rmtree(staging, ignore_errors=True)
+
+
+def _declared_model_types(host) -> list:
+    """The ``model_type``s declared by the loaded extensions, for a diagnostic. Best effort: a host build without the
+    accessor reports nothing rather than failing the export for a message."""
+    accessor = getattr(host, "declared_model_types", None)
+    if accessor is None:
+        return []
+    try:
+        return sorted(str(model_type) for model_type in accessor())
+    except Exception:  # diagnostic only
+        return []
+
+
+def _require_compression_dependencies(report: dict, parser: ArgumentParser) -> None:
+    """Fails (usage error, code 2) when the extension asked for weight compression and NNCF is not installed.
+
+    Checked on the dry run report, before the conversion reads a weight: a missing NNCF must not waste minutes of export
+    only to fail in ``WeightCompressionConfig.compress``. Only looks the module up: nothing is imported here.
+    """
+    if not any("compression" in submodel for submodel in report.get("submodels", [])):
+        return
+    if importlib.util.find_spec("nncf") is None:
+        parser.error(
+            "the extension asked for weight compression, which needs nncf: pip install \"openvino-genai[export]\" "
+            "(or export with --weight-format fp16 / fp32)"
+        )
+
+
 def _compress_submodels(report: dict, bundle: Path) -> None:
     """Applies the weight compression the extension asked for, IR by IR (read, compress, save, release)."""
     submodels = [submodel for submodel in report.get("submodels", []) if "compression" in submodel]
@@ -94,9 +137,16 @@ def _compress_submodels(report: dict, bundle: Path) -> None:
 
 
 def export_with_extensions(parser: ArgumentParser, args: Namespace, config: dict | None) -> int | None:
-    """Exports the model with a GenAI extension given with ``--extension``. Returns the exit code, or None when no
-    loaded extension converts the model (the caller converts it). Exits with a usage error (code 2) for options and
-    checkpoints the extension rejects."""
+    """Exports the model with the GenAI extensions given with ``--extension``.
+
+    Returns the exit code of the conversion, or None when this function did not convert: without ``--extension``
+    (nothing to do), or when no loaded extension converts the model. With ``--extension`` an unclaimed ``model_type`` is
+    a usage error (code 2) instead of a None return: ``--extension`` is an explicit request, so a silent fall back to
+    optimum-intel would convert the model with code the user did not ask for. Options and checkpoints the extension
+    rejects are usage errors (code 2) too.
+    """
+    if not args.extension:
+        return None
     host = _host()
     for library in args.extension:
         try:
@@ -106,25 +156,48 @@ def export_with_extensions(parser: ArgumentParser, args: Namespace, config: dict
 
     model_type = config.get("model_type") if config else None
     if not model_type:
-        return None
+        parser.error(
+            f"--extension was given, but the checkpoint `{args.model}` has no model_type in its config.json: "
+            "no loaded extension can declare it."
+        )
     model = Path(args.model)
     output = Path(args.output)
-    staging = output.with_name(output.name + ".tmp")
+    # The staging directory lives in the output's parent, which does not exist for a nested `--output a/b/c`.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Read and validate the user options before anything is created: a rejected option cannot leave a staging directory.
     options = _user_options(parser, args)
+    # mkdtemp() creates the directory 0700. os.replace() keeps the mode, so the exported model would stay readable only by
+    # this user: the staging directory gets the mode a plain mkdir() would give it under the current umask.
+    umask = os.umask(0)
+    os.umask(umask)
+    # Staging directory next to the output (the move at the end must stay on one file system) with a unique name: a
+    # "<output>.tmp" left by another process or by the user is never touched, and the export never removes it.
+    # BaseException, not Exception: parser.error() raises SystemExit, which must not leave the directory behind either.
+    staging = None
     # Claim check and validation of the options: nothing is read or written.
     try:
+        staging = Path(tempfile.mkdtemp(prefix=output.name + ".tmp-", dir=output.parent))
+        os.chmod(staging, 0o777 & ~umask)
         plan = host.export_model_with_extensions(model_type, model, staging, options, True)
+        if plan is None:
+            declared = _declared_model_types(host) or ["<none reported>"]
+            parser.error(
+                f"--extension was given, but no loaded extension converts `{model_type}` models. "
+                f"Model types declared by the loaded extensions: {', '.join(declared)}. "
+                "Load the extension of this model type, or drop --extension to let genai-cli convert the model itself."
+            )
+        if not model.is_dir():
+            parser.error(f"`{model_type}` models are converted from a local checkpoint directory, got `{args.model}`.")
+        _require_compression_dependencies(plan, parser)
+        if output.exists() and (not output.is_dir() or any(output.iterdir())):
+            parser.error(f"the output directory `{output}` exists and is not empty.")
     except Exception as error:
+        _remove_staging(staging)
         parser.error(f"`{model_type}` models are converted by an extension, which rejects this export: {_message(error)}")
-    if plan is None:
-        return None
+    except BaseException:
+        _remove_staging(staging)
+        raise
 
-    if not model.is_dir():
-        parser.error(f"`{model_type}` models are converted from a local checkpoint directory, got `{args.model}`.")
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
-        parser.error(f"the output directory `{output}` exists and is not empty.")
-
-    shutil.rmtree(staging, ignore_errors=True)
     print(f"[genai-cli] Exporting `{model_type}` with the extension", file=sys.stderr)
     # The conversion blocks in C++ for minutes: let Ctrl-C end the process instead of waiting for Python to see it.
     try:
@@ -138,10 +211,10 @@ def export_with_extensions(parser: ArgumentParser, args: Namespace, config: dict
         os.replace(staging, output)
     except Exception as error:
         print(f"[genai-cli] The export of `{model_type}` failed: {_message(error)}", file=sys.stderr)
-        shutil.rmtree(staging, ignore_errors=True)
+        _remove_staging(staging)
         return 1
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        _remove_staging(staging)
         raise
     finally:
         if previous_handler is not None:

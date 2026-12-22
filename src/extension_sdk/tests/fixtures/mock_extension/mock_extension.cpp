@@ -126,10 +126,18 @@ public:
                 stream(in, static_cast<int64_t>(value.as<int64_t>()), out);
             } else if (key == "video_streamer") {
                 continue;  // callbacks are never echoed back
+            } else if (key == "chunk") {
+                // Template of the streamed chunk: each chunk the callback receives starts with a copy of it (keys of
+                // `chunk` are not echoed in `out` either). Without `stream` no chunk is sent, see stream_chunk().
+                continue;
             } else {
                 out["type_of_" + key] = type_name(value);
                 out[key] = value;
             }
+        }
+        const auto chunk_it = in.find("chunk");
+        if (chunk_it != in.end()) {
+            stream_chunk(in, chunk_it->second.as<ov::AnyMap>(), out);
         }
         return out;
     }
@@ -159,13 +167,19 @@ private:
             throw std::runtime_error("stream requires 'video_streamer' callback");
         }
         const auto& cb = it->second.as<Callback>();
+        // Every chunk starts with the values of the `chunk` template; without one it carries a lone "video":
+        // a u8 {1,1,1,2,2} tensor filled with the chunk index.
+        const auto chunk_it = in.find("chunk");
+        const auto template_chunk = chunk_it == in.end() ? ov::AnyMap{} : chunk_it->second.as<ov::AnyMap>();
         int64_t sent = 0;
         int64_t status = 0;
         for (int64_t i = 0; i < count; ++i) {
-            ov::Tensor chunk(ov::element::u8, ov::Shape{1, 1, 1, 2, 2});
-            std::memset(chunk.data(), static_cast<int>(i), chunk.get_byte_size());
+            ov::AnyMap payload = template_chunk;
+            ov::Tensor video(ov::element::u8, ov::Shape{1, 1, 1, 2, 2});
+            std::memset(video.data(), static_cast<int>(i), video.get_byte_size());
+            payload.emplace("video", video);  // a template key wins
             ++sent;
-            status = static_cast<int64_t>(cb(ov::AnyMap{{"video", chunk}}));
+            status = static_cast<int64_t>(cb(payload));
             if (status != 0) {
                 break;
             }
@@ -175,6 +189,19 @@ private:
         }
         out["chunks_sent"] = sent;
         out["status"] = status;
+    }
+
+    // Streams the `chunk` template once as is when the caller asked for a streamer without `stream` (one chunk, no end
+    // marker): the C++ -> Python conversion of a chunk is testable without the streaming contract. No streamer, nothing.
+    static void stream_chunk(const ov::AnyMap& in, const ov::AnyMap& chunk, ov::AnyMap& /*out*/) {
+        auto it = in.find("video_streamer");
+        if (it == in.end() || !it->second.is<Callback>()) {
+            return;
+        }
+        if (in.count("stream")) {
+            return;  // stream() already sent the chunks, this one is its last one
+        }
+        it->second.as<Callback>()(chunk);
     }
 
     std::string m_device;

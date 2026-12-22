@@ -16,11 +16,30 @@
 #include "openvino/genai/dev/extensions.hpp"
 #include "openvino/genai/dev/generic_pipeline.hpp"
 #include "openvino/runtime/tensor.hpp"
+#include "py_utils.hpp"
 
 namespace py = pybind11;
 
 namespace {
 
+// The canonical value set of the extension API is narrower than what ov::genai::AnyMap properties accept (that one also
+// takes float, int, std::vector<float>, ...), and its tensors must come back as numpy views, so the dev module keeps its
+// own ov::Any <-> Python conversion (any_to_py / any_map_to_dict below) instead of the generic one of py_utils.cpp.
+//
+// Input conversion. Input tensors are built as non-owning views over the caller's buffers, so their lifetime is bounded
+// by the caller's: a contiguous numpy array is viewed in place, a strided one is copied into `keepalive`, and `keepalive`
+// lives until generate() returns (see the lifetime contract in init_dev() and generic_pipeline.hpp, v5.7 §5.1). The
+// extension only reads the tensors during generate(); it must not keep a copy of the buffer past that call.
+struct InputContext {
+    std::vector<py::object> keepalive;
+    std::shared_ptr<std::exception_ptr> callback_error = std::make_shared<std::exception_ptr>();
+};
+
+ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx);
+ov::AnyMap dict_to_any_map(const py::dict& dict, InputContext& ctx, const std::string& path);
+
+// The numpy dtype <-> ov::element::Type pairs of the canonical tensor set. ndarray_to_tensor below converts the inputs,
+// element_type_to_dtype the output views.
 ov::element::Type dtype_to_element_type(const py::dtype& dtype) {
     if (dtype.is(py::dtype::of<uint8_t>())) return ov::element::u8;
     if (dtype.is(py::dtype::of<int8_t>())) return ov::element::i8;
@@ -37,6 +56,38 @@ ov::element::Type dtype_to_element_type(const py::dtype& dtype) {
         return ov::element::f16;
     }
     throw py::type_error("unsupported numpy dtype for GenericPipeline: " + py::repr(dtype).cast<std::string>());
+}
+
+// A numpy scalar is the Python spelling of a canonical scalar: normalized exactly as the plain Python type would be, at
+// any nesting depth (the list branch below would otherwise read an ndarray scalar as a tensor).
+ov::Any numpy_scalar_to_any(const py::handle& scalar);
+
+// Output conversion of an ov::AnyMap / a vector<ov::AnyMap> at any nesting depth: any_to_py below uses it for the nested
+// map branches, so it is declared here and defined after any_to_py.
+py::dict any_map_to_dict(const ov::AnyMap& map);
+
+ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx) {
+    py::array contiguous = py::array::ensure(array, py::array::c_style);
+    if (!contiguous) {
+        throw py::type_error("cannot convert array to a C-contiguous array");
+    }
+    ctx.keepalive.push_back(contiguous);
+    std::vector<size_t> shape(contiguous.shape(), contiguous.shape() + contiguous.ndim());
+    return ov::Tensor(dtype_to_element_type(contiguous.dtype()), ov::Shape(shape), const_cast<void*>(contiguous.data()));
+}
+
+ov::Any numpy_scalar_to_any(const py::handle& scalar) {
+    const py::dtype dtype = scalar.attr("dtype");
+    if (dtype.attr("kind").cast<std::string>() == "b") {
+        return ov::Any(scalar.attr("item")().cast<bool>());
+    }
+    if (dtype.attr("kind").cast<std::string>() == "u") {
+        return ov::Any(scalar.attr("item")().cast<uint64_t>());
+    }
+    if (dtype.attr("kind").cast<std::string>() == "i") {
+        return ov::Any(scalar.attr("item")().cast<int64_t>());
+    }
+    return ov::Any(scalar.attr("item")().cast<double>());  // 'f': every floating width normalizes to double
 }
 
 py::dtype element_type_to_dtype(const ov::element::Type& type) {
@@ -58,7 +109,8 @@ py::dtype element_type_to_dtype(const ov::element::Type& type) {
     }
 }
 
-// Zero copy view; the capsule keeps the ov::Tensor (and therefore its buffer and allocator) alive.
+// Zero copy view; the capsule keeps the ov::Tensor (and therefore its buffer and allocator) alive, so the returned
+// array stays valid after the chunk, the callback and the pipeline are gone.
 py::object tensor_to_numpy(const ov::Tensor& tensor) {
     auto* holder = new ov::Tensor(tensor);
     py::capsule owner(holder, [](void* ptr) {
@@ -72,22 +124,44 @@ py::object tensor_to_numpy(const ov::Tensor& tensor) {
     return py::array(element_type_to_dtype(tensor.get_element_type()), shape, strides, tensor.data(), owner);
 }
 
-// Input conversion. Contiguous copies of strided arrays live in `keepalive` until generate() returns.
-struct InputContext {
-    std::vector<py::object> keepalive;
-    std::shared_ptr<std::exception_ptr> callback_error = std::make_shared<std::exception_ptr>();
-};
-
-ov::AnyMap dict_to_any_map(const py::dict& dict, InputContext& ctx, const std::string& path);
-
-ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx) {
-    py::array contiguous = py::array::ensure(array, py::array::c_style);
-    if (!contiguous) {
-        throw py::type_error("cannot convert array to a C-contiguous array");
+py::object any_to_py(const ov::Any& value) {
+    if (value.empty()) return py::none();
+    if (value.is<bool>()) return py::cast(value.as<bool>());
+    if (value.is<int64_t>()) return py::cast(value.as<int64_t>());
+    if (value.is<uint64_t>()) return py::cast(value.as<uint64_t>());
+    if (value.is<double>()) return py::cast(value.as<double>());
+    if (value.is<std::string>()) return py::cast(value.as<std::string>());
+    if (value.is<ov::Tensor>()) return tensor_to_numpy(value.as<ov::Tensor>());
+    if (value.is<std::vector<ov::Tensor>>()) {
+        py::list list;
+        for (const auto& t : value.as<std::vector<ov::Tensor>>()) list.append(tensor_to_numpy(t));
+        return list;
     }
-    ctx.keepalive.push_back(contiguous);
-    std::vector<size_t> shape(contiguous.shape(), contiguous.shape() + contiguous.ndim());
-    return ov::Tensor(dtype_to_element_type(contiguous.dtype()), ov::Shape(shape), const_cast<void*>(contiguous.data()));
+    if (value.is<std::vector<bool>>()) return py::cast(value.as<std::vector<bool>>());
+    if (value.is<std::vector<int64_t>>()) return py::cast(value.as<std::vector<int64_t>>());
+    if (value.is<std::vector<uint64_t>>()) return py::cast(value.as<std::vector<uint64_t>>());
+    if (value.is<std::vector<double>>()) return py::cast(value.as<std::vector<double>>());
+    if (value.is<std::vector<std::string>>()) return py::cast(value.as<std::vector<std::string>>());
+    // Nested maps are converted with any_map_to_dict, not with py_utils.cpp: a tensor they hold must come back as a numpy
+    // view here, not as an ov::Tensor.
+    if (value.is<ov::AnyMap>()) return any_map_to_dict(value.as<ov::AnyMap>());
+    if (value.is<std::vector<ov::AnyMap>>()) {
+        py::list list;
+        for (const auto& m : value.as<std::vector<ov::AnyMap>>()) list.append(any_map_to_dict(m));
+        return list;
+    }
+    throw py::type_error(std::string("cannot convert GenericPipeline output to Python: unsupported stored type '") +
+                         value.type_info().name() + "' (not in the canonical value set)");
+}
+
+// The Python dict an ov::AnyMap becomes: every value goes through any_to_py, so tensors at any nesting depth are numpy
+// views and a value outside the canonical set throws TypeError (naming the type) instead of being silently dropped.
+py::dict any_map_to_dict(const ov::AnyMap& map) {
+    py::dict result;
+    for (const auto& [key, value] : map) {
+        result[py::str(key)] = any_to_py(value);
+    }
+    return result;
 }
 
 ov::genai::dev::GenericStreamerCallback wrap_callback(const py::object& callable, InputContext& ctx) {
@@ -103,24 +177,9 @@ ov::genai::dev::GenericStreamerCallback wrap_callback(const py::object& callable
             return ov::genai::StreamingStatus::CANCEL;
         }
         try {
-            py::dict py_chunk;
-            for (const auto& [key, value] : chunk) {
-                py::object converted;
-                if (value.is<ov::Tensor>()) {
-                    converted = tensor_to_numpy(value.as<ov::Tensor>());
-                } else if (value.is<bool>()) {
-                    converted = py::cast(value.as<bool>());
-                } else if (value.is<int64_t>()) {
-                    converted = py::cast(value.as<int64_t>());
-                } else if (value.is<double>()) {
-                    converted = py::cast(value.as<double>());
-                } else if (value.is<std::string>()) {
-                    converted = py::cast(value.as<std::string>());
-                } else {
-                    continue;
-                }
-                py_chunk[py::str(key)] = converted;
-            }
+            // A key the extension sends with a type outside the canonical set is a contract violation of that extension:
+            // any_to_py throws TypeError (naming the type) instead of dropping the value from the callback's dict.
+            py::dict py_chunk = any_map_to_dict(chunk);
             py::object result = (*holder)(py_chunk);
             if (result.is_none()) {
                 return ov::genai::StreamingStatus::RUNNING;
@@ -161,7 +220,7 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
         return ov::Any(ndarray_to_tensor(obj.cast<py::array>(), ctx));
     }
     if (py::isinstance(obj, numpy.attr("generic"))) {
-        return py_to_any(obj.attr("item")(), ctx, path);
+        return numpy_scalar_to_any(obj);
     }
     if (py::isinstance<ov::Tensor>(obj)) {
         return ov::Any(obj.cast<ov::Tensor>());
@@ -177,15 +236,24 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
         }
         bool all_bool = true, all_int = true, all_number = true, all_str = true, all_dict = true, all_tensor = true;
         for (const auto& item : seq) {
-            const bool is_bool = py::isinstance<py::bool_>(item);
-            const bool is_int = py::isinstance<py::int_>(item) && !is_bool;
-            const bool is_float = py::isinstance<py::float_>(item);
+            const bool is_numpy_scalar = py::isinstance(item, numpy.attr("generic"));
+            const auto scalar_kind = [&]() -> char {
+                if (py::isinstance<py::bool_>(item)) return 'b';
+                if (py::isinstance<py::int_>(item)) return 'i';
+                if (py::isinstance<py::float_>(item)) return 'f';
+                if (is_numpy_scalar) return item.attr("dtype").attr("kind").cast<std::string>().at(0);
+                return 'o';
+            }();
+            const bool is_bool = scalar_kind == 'b';
+            const bool is_int = scalar_kind == 'i' || scalar_kind == 'u';
+            const bool is_float = scalar_kind == 'f';
             all_bool &= is_bool;
             all_int &= is_int;
             all_number &= (is_int || is_float);
             all_str &= py::isinstance<py::str>(item);
             all_dict &= py::isinstance<py::dict>(item);
-            all_tensor &= (py::isinstance(item, numpy.attr("ndarray")) || py::isinstance<ov::Tensor>(item));
+            // A 0-d numpy array is a tensor like any other ndarray; a numpy scalar was normalized above.
+            all_tensor &= (!is_numpy_scalar && py::isinstance(item, numpy.attr("ndarray"))) || py::isinstance<ov::Tensor>(item);
         }
         if (all_bool) return ov::Any(obj.cast<std::vector<bool>>());
         if (all_int) return ov::Any(obj.cast<std::vector<int64_t>>());
@@ -222,43 +290,6 @@ ov::AnyMap dict_to_any_map(const py::dict& dict, InputContext& ctx, const std::s
         result.emplace(key, py_to_any(item.second, ctx, path.empty() ? key : path + "." + key));
     }
     return result;
-}
-
-py::object any_to_py(const ov::Any& value);
-
-py::dict any_map_to_dict(const ov::AnyMap& map) {
-    py::dict result;
-    for (const auto& [key, value] : map) {
-        result[py::str(key)] = any_to_py(value);
-    }
-    return result;
-}
-
-py::object any_to_py(const ov::Any& value) {
-    if (value.empty()) return py::none();
-    if (value.is<bool>()) return py::cast(value.as<bool>());
-    if (value.is<int64_t>()) return py::cast(value.as<int64_t>());
-    if (value.is<uint64_t>()) return py::cast(value.as<uint64_t>());
-    if (value.is<double>()) return py::cast(value.as<double>());
-    if (value.is<std::string>()) return py::cast(value.as<std::string>());
-    if (value.is<ov::Tensor>()) return tensor_to_numpy(value.as<ov::Tensor>());
-    if (value.is<std::vector<ov::Tensor>>()) {
-        py::list list;
-        for (const auto& t : value.as<std::vector<ov::Tensor>>()) list.append(tensor_to_numpy(t));
-        return list;
-    }
-    if (value.is<std::vector<bool>>()) return py::cast(value.as<std::vector<bool>>());
-    if (value.is<std::vector<int64_t>>()) return py::cast(value.as<std::vector<int64_t>>());
-    if (value.is<std::vector<uint64_t>>()) return py::cast(value.as<std::vector<uint64_t>>());
-    if (value.is<std::vector<double>>()) return py::cast(value.as<std::vector<double>>());
-    if (value.is<std::vector<std::string>>()) return py::cast(value.as<std::vector<std::string>>());
-    if (value.is<ov::AnyMap>()) return any_map_to_dict(value.as<ov::AnyMap>());
-    if (value.is<std::vector<ov::AnyMap>>()) {
-        py::list list;
-        for (const auto& m : value.as<std::vector<ov::AnyMap>>()) list.append(any_map_to_dict(m));
-        return list;
-    }
-    throw py::type_error("cannot convert GenericPipeline output to Python: unsupported type");
 }
 
 ov::AnyMap kwargs_to_properties(const py::kwargs& kwargs) {
@@ -319,9 +350,26 @@ void init_dev(py::module_& main_module) {
         "genai-cli export options by long name with '_'; the extension raises for options it does not support. "
         "dry_run only validates and describes the result.");
 
+    m.def(
+        "declared_model_types",
+        []() {
+            return ov::genai::dev::declared_model_types();
+        },
+        "The `model_type`s declared by the GenAI extensions loaded with add_extension(), sorted. Diagnostics only: it "
+        "explains why export_model_with_extensions() returns None for a model type.");
+
     py::class_<ov::genai::dev::GenericPipeline>(m,
                                            "GenericPipeline",
-                                           "Task agnostic pipeline served by an extension loaded with add_extension().")
+                                           "Task agnostic pipeline served by an extension loaded with add_extension().\n\n"
+                                           "Inputs and outputs of generate() are restricted to the canonical value set: None, "
+                                           "bool, int, float, str, numpy arrays / ov::Tensor, lists of one canonical type, dicts "
+                                           "and callables (inputs only). Narrow integers and floats are normalized like the C++ "
+                                           "API normalizes them (int -> int64, unsigned -> uint64, float -> double). Input "
+                                           "tensors only borrow the caller's memory: numpy arrays are viewed in place (strided "
+                                           "ones are copied for the duration of the call) and are only read while generate() "
+                                           "runs, so the extension must not keep a reference to their buffer after it returns. "
+                                           "Output tensors and streamer chunks own their memory through a capsule and stay "
+                                           "valid after generate() returns.")
         .def(py::init([](const std::string& task_type,
                          const std::filesystem::path& models_path,
                          const std::string& device,
@@ -355,6 +403,8 @@ void init_dev(py::module_& main_module) {
                 for (auto& [key, value] : dict_to_any_map(kwargs, ctx, "inputs")) {
                     in[key] = value;
                 }
+                // `ctx` (and therefore the arrays / contiguous copies the input tensors borrow) outlives the call:
+                // input tensors are only read while generate() runs, which is exactly the documented contract.
                 ov::AnyMap out;
                 {
                     py::gil_scoped_release release;
@@ -375,5 +425,11 @@ void init_dev(py::module_& main_module) {
             },
             py::arg("inputs") = py::none(),
             "Runs the pipeline. Inputs: dict and / or keyword arguments restricted to canonical types "
-            "(numpy arrays, str, int, float, bool, lists, dicts, callables).");
+            "(numpy arrays, str, int, float, bool, lists, dicts, callables).\n\n"
+            "Input tensors borrow the caller's memory and are only read while generate() runs: the arrays passed here "
+            "must not be mutated or resized by another thread before it returns, and the extension must not retain "
+            "their buffer. The returned dict carries the canonical output types; numpy arrays in it are zero copy views "
+            "that keep their ov::Tensor alive and stay valid after the pipeline is gone. A streamer callback receives "
+            "chunks whose values are converted from the canonical scalar / tensor types only; a chunk key of any other "
+            "type raises TypeError instead of being dropped.");
 }
