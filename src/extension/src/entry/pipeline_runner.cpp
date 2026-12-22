@@ -4,7 +4,9 @@
 
 #include "entry/pipeline_runner.hpp"
 
-#include <yaml-cpp/yaml.h>
+#ifdef GENAI_EXT_WITH_LEGACY_YAML
+#include "entry/legacy_yaml_loader.hpp"
+#endif
 
 #include <algorithm>
 #include <fstream>
@@ -13,7 +15,7 @@
 #include "engine/environment/pipeline_environment.hpp"
 #include "engine/utils/streamer_utils.hpp"
 #include "openvino/genai/dev/generic_streamer.hpp"
-#include "engine/utils/yaml_utils.hpp"
+#include "engine/utils/json_config_utils.hpp"
 #include "openvino/core/except.hpp"
 
 namespace ov {
@@ -23,7 +25,9 @@ namespace ext {
 
 namespace {
 
-constexpr const char* kDefaultYaml = "openvino_genai_pipeline.json";
+constexpr const char* kDefaultPipelineConfig = "openvino_genai_pipeline.json";
+constexpr const char* kLegacyYamlSuffix = ".yaml";
+constexpr const char* kDevicePlaceholder = "${device}";
 constexpr const char* kConfigProperty = "pipeline_config";
 constexpr const char* kCacheDirProperty = "cache_dir";
 
@@ -35,10 +39,35 @@ std::string read_text(const std::filesystem::path& path) {
     return ss.str();
 }
 
-void replace_all(std::string& text, const std::string& from, const std::string& to) {
-    for (size_t pos = text.find(from); pos != std::string::npos; pos = text.find(from, pos + to.size())) {
-        text.replace(pos, from.size(), to);
+// Replaces ${device} in every string value of the parsed AST. Substituting on AST strings (not on the raw text) keeps a
+// device name such as "CPU" from ever changing the config's structure, e.g. inside a key or a JSON escape.
+void substitute_device(nlohmann::ordered_json& node, const std::string& device) {
+    if (node.is_string()) {
+        std::string& text = *node.get_ptr<std::string*>();
+        for (size_t pos = text.find(kDevicePlaceholder); pos != std::string::npos;
+             pos = text.find(kDevicePlaceholder, pos + device.size())) {
+            text.replace(pos, std::char_traits<char>::length(kDevicePlaceholder), device);
+        }
+    } else if (node.is_array()) {
+        for (auto& item : node) {
+            substitute_device(item, device);
+        }
+    } else if (node.is_object()) {
+        for (auto& item : node.items()) {
+            substitute_device(item.value(), device);
+        }
     }
+}
+
+// Typed module property -> JSON value, so a double keeps every bit of precision it was given (GA-14) instead of being
+// rounded through the string form the previous YAML-based path used.
+nlohmann::ordered_json property_to_json(const std::string& key, const ov::Any& value) {
+    if (value.is<std::string>()) return nlohmann::ordered_json(value.as<std::string>());
+    if (value.is<bool>()) return nlohmann::ordered_json(value.as<bool>());
+    if (value.is<int64_t>()) return nlohmann::ordered_json(value.as<int64_t>());
+    if (value.is<uint64_t>()) return nlohmann::ordered_json(value.as<uint64_t>());
+    if (value.is<double>()) return nlohmann::ordered_json(value.as<double>());
+    OPENVINO_THROW("property '", key, "' must be a string, bool or number");
 }
 
 std::string scalar_to_string(const std::string& key, const ov::Any& value) {
@@ -50,19 +79,9 @@ std::string scalar_to_string(const std::string& key, const ov::Any& value) {
     OPENVINO_THROW("property '", key, "' must be a string, bool or number");
 }
 
-// G14: a model directory must not name libraries to load.
-void reject_library_keys(const YAML::Node& root) {
-    for (const char* key : {"model_provider_paths", "plugin"}) {
-        OPENVINO_ASSERT(!root[key], "pipeline config must not declare '", key, "': libraries are loaded only via add_extension()");
-        if (root["global_context"]) {
-            OPENVINO_ASSERT(!root["global_context"][key], "pipeline config must not declare '", key, "'");
-        }
-    }
-}
-
-void apply_properties(YAML::Node& root, const ov::AnyMap& properties) {
-    YAML::Node modules = root["pipeline_modules"];
-    OPENVINO_ASSERT(modules && modules.IsMap(), "pipeline config has no 'pipeline_modules'");
+void apply_properties(nlohmann::ordered_json& root, const ov::AnyMap& properties) {
+    auto modules = root.find("pipeline_modules");
+    OPENVINO_ASSERT(modules != root.end() && modules->is_object(), "pipeline config has no 'pipeline_modules'");
     std::string cache_dir;
     for (const auto& [key, value] : properties) {
         if (key == kConfigProperty) continue;
@@ -76,17 +95,43 @@ void apply_properties(YAML::Node& root, const ov::AnyMap& properties) {
                         "' or '<module>.<param>')");
         const std::string module = key.substr(0, dot);
         const std::string param = key.substr(dot + 1);
-        OPENVINO_ASSERT(modules[module], "property '", key, "': pipeline config has no module '", module, "'");
-        modules[module]["params"][param] = scalar_to_string(key, value);
+        auto module_it = modules->find(module);
+        OPENVINO_ASSERT(module_it != modules->end(),
+                        "property '", key, "': pipeline config has no module '", module, "'");
+        (*module_it)["params"][param] = property_to_json(key, value);
     }
     if (!cache_dir.empty()) {
-        for (auto it = modules.begin(); it != modules.end(); ++it) {
-            YAML::Node params = it->second["params"];
-            if (params && params[kCacheDirProperty]) {
-                params[kCacheDirProperty] = (std::filesystem::path(cache_dir) / it->first.as<std::string>()).string();
+        for (auto& [module_name, module] : modules->items()) {
+            auto params = module.find("params");
+            if (params != module.end() && params->is_object() && params->contains(kCacheDirProperty)) {
+                (*params)[kCacheDirProperty] = (std::filesystem::path(cache_dir) / module_name).string();
             }
         }
     }
+}
+
+// A .yaml pipeline config is only reachable through the isolated legacy front-end, and only when it was built in.
+nlohmann::ordered_json parse_config(const std::string& text, const std::string& config_name) {
+    if (config_name.size() >= std::char_traits<char>::length(kLegacyYamlSuffix) &&
+        config_name.compare(config_name.size() - std::char_traits<char>::length(kLegacyYamlSuffix),
+                            std::char_traits<char>::length(kLegacyYamlSuffix),
+                            kLegacyYamlSuffix) == 0) {
+#ifdef GENAI_EXT_WITH_LEGACY_YAML
+        return ov::pipeline::ext::parse_legacy_yaml(text, config_name);
+#else
+        OPENVINO_THROW("pipeline config '",
+                       config_name,
+                       "' is YAML, but this build has no legacy YAML front-end (GENAI_EXT_WITH_LEGACY_YAML=OFF); "
+                       "convert it to JSON with tools/yaml_to_json.py");
+#endif
+    }
+    nlohmann::ordered_json root;
+    try {
+        root = nlohmann::ordered_json::parse(text);
+    } catch (const nlohmann::ordered_json::exception& ex) {
+        OPENVINO_THROW("pipeline config '", config_name, "' is not valid JSON: ", ex.what());
+    }
+    return root;
 }
 
 // The engine may keep port values after generate() returns; the canonical callback must not outlive the call.
@@ -167,18 +212,20 @@ PipelineRunner::PipelineRunner(const std::filesystem::path& models_path,
                                extension_sdk::IHostServices& host,
                                std::shared_ptr<ov::pipeline::ModuleFactory> factory) {
     const auto config_it = properties.find(kConfigProperty);
-    const std::string config_name = config_it != properties.end() ? config_it->second.as<std::string>() : kDefaultYaml;
+    const std::string config_name =
+        config_it != properties.end() ? config_it->second.as<std::string>() : kDefaultPipelineConfig;
     OPENVINO_ASSERT(std::filesystem::path(config_name).filename() == config_name,
                     "pipeline_config must be a file name inside the model directory, got '",
                     config_name,
                     "'");
-    std::string text = read_text(models_path / config_name);
-    replace_all(text, "${device}", device);
+    const std::string text = read_text(models_path / config_name);
 
-    YAML::Node root = YAML::Load(text);
-    reject_library_keys(root);
+    // G14 ('model_provider_paths' / 'plugin' are rejected) is enforced once, by load_config_from_node() ->
+    // validate_config_schema() below, which covers the top level, 'global_context' and every module.
+    nlohmann::ordered_json root = parse_config(text, config_name);
     apply_properties(root, properties);
-    root.remove("task");  // routed by the host; not part of the engine schema
+    substitute_device(root, device);
+    root.erase("task");  // routed by the host; not part of the engine schema
 
     auto desc = ov::pipeline::utils::load_config_from_node(root, models_path.string());
     OPENVINO_ASSERT(desc != nullptr, "Failed to parse '", (models_path / config_name).string(), "'");

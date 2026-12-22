@@ -4,8 +4,6 @@
 
 #include "entry/composable_provider.hpp"
 
-#include <yaml-cpp/yaml.h>
-
 #include <algorithm>
 
 #include "entry/pipeline_runner.hpp"

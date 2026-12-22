@@ -5,8 +5,12 @@
 include(FetchContent)
 include(GNUInstallDirs)
 
-# yaml-cpp 0.8.0 declares cmake_minimum_required(3.4) which CMake >= 4 rejects: populate, patch, then add.
-if(NOT TARGET yaml-cpp)
+# Legacy .yaml pipeline configs are supported by an isolated front-end (src/entry/legacy_yaml_loader.*) only. The core
+# DAG engine is JSON native: with this OFF, yaml-cpp is neither fetched nor linked and the build carries no YAML symbols.
+option(GENAI_EXT_WITH_LEGACY_YAML "Support legacy .yaml pipeline configs via isolated front-end" ON)
+
+if(GENAI_EXT_WITH_LEGACY_YAML AND NOT TARGET yaml-cpp)
+    # yaml-cpp 0.8.0 declares cmake_minimum_required(3.4) which CMake >= 4 rejects: populate, patch, then add.
     FetchContent_Declare(yaml-cpp
         URL https://github.com/jbeder/yaml-cpp/archive/refs/tags/0.8.0.tar.gz
         URL_HASH SHA256=fbe74bbdcee21d656715688706da3c8becfd946d92cd44705cc6098bb23b3a16)

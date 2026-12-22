@@ -29,8 +29,8 @@ set(GENAI_EXT_ENGINE_SOURCES
     src/engine/utils/tensor_dump.cpp
     src/engine/utils/tensor_utils.cpp
     src/engine/utils/type_conversion.cpp
-    src/engine/utils/yaml_cfg_auto_padding.cpp
-    src/engine/utils/yaml_utils.cpp
+    src/engine/utils/json_cfg_auto_padding.cpp
+    src/engine/utils/json_config_utils.cpp
     src/modules/common/io/md_io.cpp
     src/modules/common/loop/loop_module.cpp
     src/modules/common/register_common_modules.cpp)
@@ -40,7 +40,8 @@ target_include_directories(openvino_genai_extension_engine PUBLIC
     "${GENAI_EXT_ROOT}/src"
     "${GENAI_EXT_ROOT}/src/engine/include"
     "${OpenVINOGenAI_SOURCE_DIR}/src/cpp/include")
-target_link_libraries(openvino_genai_extension_engine PUBLIC openvino::runtime openvino::threading yaml-cpp
+# The engine is JSON native: yaml-cpp is never linked here, it belongs to the optional legacy front-end only.
+target_link_libraries(openvino_genai_extension_engine PUBLIC openvino::runtime openvino::threading
                       nlohmann_json::nlohmann_json openvino_genai_extension_sdk)
 set_target_properties(openvino_genai_extension_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON
@@ -69,11 +70,18 @@ set_target_properties(openvino_genai_extension_capabilities PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
 
+# Optional isolated legacy YAML front-end: the only place yaml-cpp is compiled and linked into.
+set(GENAI_EXT_ENTRY_LEGACY_YAML_SOURCES)
+if(GENAI_EXT_WITH_LEGACY_YAML)
+    list(APPEND GENAI_EXT_ENTRY_LEGACY_YAML_SOURCES src/entry/legacy_yaml_loader.cpp)
+endif()
+
 add_library(openvino_genai_extension SHARED
     src/entry/extension_entry.cpp
     src/entry/composable_provider.cpp
     src/entry/model_exporter.cpp
     src/entry/pipeline_runner.cpp
+    ${GENAI_EXT_ENTRY_LEGACY_YAML_SOURCES}
     ${GENAI_EXT_FAMILY_SOURCES})
 target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
 if(GENAI_EXT_WITH_CONVERTER)
@@ -86,6 +94,11 @@ if(GENAI_EXT_WITH_CONVERTER)
 endif()
 target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_capabilities
                       openvino_genai_extension_engine)
+if(GENAI_EXT_WITH_LEGACY_YAML)
+    target_compile_definitions(openvino_genai_extension PRIVATE GENAI_EXT_WITH_LEGACY_YAML)
+    target_link_libraries(openvino_genai_extension PRIVATE yaml-cpp)
+    # '--exclude-libs,ALL' (below) keeps yaml-cpp's symbols local: only the front-end uses them.
+endif()
 set_target_properties(openvino_genai_extension PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
@@ -103,5 +116,8 @@ install(TARGETS openvino_genai_extension
 install(DIRECTORY samples/ DESTINATION samples/extension COMPONENT genai_extension_samples EXCLUDE_FROM_ALL
         PATTERN "__pycache__" EXCLUDE)
 
-enable_testing()
-add_subdirectory(tests)
+# Only when tests are enabled: ENABLE_GENAI_EXTENSION=ON with ENABLE_TESTS=OFF must configure (and install) cleanly.
+if(ENABLE_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

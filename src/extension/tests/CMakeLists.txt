@@ -4,6 +4,8 @@
 
 # Tests of the real extension library and its engine. Host layer tests and the mock extensions live in
 # src/extension_sdk/tests (they are the SDK's own consistency tests).
+#
+# Every test carries the OV_EXT label: the acceptance gate runs them with `ctest -L OV_EXT` (G-RT-1 / G-GA-1).
 
 enable_testing()
 
@@ -13,11 +15,13 @@ if(TARGET openvino_genai_extension AND GENAI_EXT_WITH_DEMO_FAMILY)
     target_link_libraries(ov_genai_ext_tests PRIVATE openvino::genai gtest_main)
     target_compile_definitions(ov_genai_ext_tests PRIVATE
         GENAI_EXT_LIBRARY="$<TARGET_FILE:openvino_genai_extension>"
+        GENAI_EXT_WITH_LEGACY_YAML_VALUE="$<IF:$<BOOL:${GENAI_EXT_WITH_LEGACY_YAML}>,ON,OFF>"
         DEMO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/demo_scale_add")
     add_dependencies(ov_genai_ext_tests openvino_genai_extension)
     set_target_properties(ov_genai_ext_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
     add_test(NAME ov_genai_ext_tests COMMAND ov_genai_ext_tests)
+    set_tests_properties(ov_genai_ext_tests PROPERTIES LABELS "OV_EXT")
 
     if(ENABLE_PYTHON AND TARGET py_openvino_genai AND Python3_EXECUTABLE)
         add_test(NAME ov_genai_ext_python_tests
@@ -26,6 +30,7 @@ if(TARGET openvino_genai_extension AND GENAI_EXT_WITH_DEMO_FAMILY)
                          DEMO_FIXTURE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/demo_scale_add
                          OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
                          ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/python/test_demo_extension.py")
+        set_tests_properties(ov_genai_ext_python_tests PROPERTIES LABELS "OV_EXT")
     endif()
 endif()
 
@@ -40,6 +45,7 @@ if(TARGET openvino_genai_extension AND ENABLE_PYTHON AND TARGET py_openvino_gena
                      OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
                      GENAI_PY_SRC=${OpenVINOGenAI_SOURCE_DIR}/src/python
                      ${Python3_EXECUTABLE} "${OpenVINOGenAI_SOURCE_DIR}/src/extension_sdk/tests/python/test_genai_cli_export.py")
+    set_tests_properties(ov_genai_ext_cli_export_python_tests PROPERTIES LABELS "OV_EXT")
 endif()
 
 # Capability layer tests (CPU only, no model data).
@@ -48,6 +54,30 @@ target_link_libraries(ov_genai_capability_tests PRIVATE openvino_genai_extension
 set_target_properties(ov_genai_capability_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
 add_test(NAME ov_genai_capability_tests COMMAND ov_genai_capability_tests)
+set_tests_properties(ov_genai_capability_tests PROPERTIES LABELS "OV_EXT")
+
+# JSON native core config utilities + the isolated legacy YAML front-end (GA-3). The legacy half is compiled only when
+# GENAI_EXT_WITH_LEGACY_YAML=ON; the same binary then proves a pure JSON build stays clean (G-GA-1) and that the AST
+# matches tools/yaml_to_json.py (G-GA-2).
+add_executable(ov_genai_config_tests entry/legacy_yaml_loader_tests.cpp)
+target_link_libraries(ov_genai_config_tests PRIVATE openvino_genai_extension_engine gtest_main)
+set_target_properties(ov_genai_config_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+if(GENAI_EXT_WITH_LEGACY_YAML)
+    # The legacy front-end is part of the extension library target; compile the loader into the test too so the test
+    # binary has no dependency on the .so and can still resolve its symbols.
+    target_sources(ov_genai_config_tests PRIVATE "${GENAI_EXT_ROOT}/src/entry/legacy_yaml_loader.cpp")
+    target_link_libraries(ov_genai_config_tests PRIVATE yaml-cpp)
+    target_compile_definitions(ov_genai_config_tests PRIVATE
+        GENAI_EXT_WITH_LEGACY_YAML
+        LEGACY_YAML_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+endif()
+find_package(Python3 QUIET COMPONENTS Interpreter)
+target_compile_definitions(ov_genai_config_tests PRIVATE
+    PYTHON3_EXECUTABLE="${Python3_EXECUTABLE}"
+    YAML_TO_JSON_ORACLE="${CMAKE_CURRENT_SOURCE_DIR}/python/yaml_to_json_oracle.py")
+add_test(NAME ov_genai_config_tests COMMAND ov_genai_config_tests)
+set_tests_properties(ov_genai_config_tests PROPERTIES LABELS "OV_EXT")
 
 # FlashVSR runtime library tests (CPU only, no model data).
 if(TARGET openvino_genai_flashvsr_runtime)
@@ -63,6 +93,7 @@ if(TARGET openvino_genai_flashvsr_runtime)
     set_target_properties(ov_genai_flashvsr_runtime_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
     add_test(NAME ov_genai_flashvsr_runtime_tests COMMAND ov_genai_flashvsr_runtime_tests)
+    set_tests_properties(ov_genai_flashvsr_runtime_tests PROPERTIES LABELS "OV_EXT")
 endif()
 
 # The restricted torch pickle reader of the model converter (G16: a malicious checkpoint must not run anything).
@@ -75,4 +106,5 @@ if(GENAI_EXT_WITH_CONVERTER)
     set_target_properties(ov_genai_torch_pickle_loader_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
     add_test(NAME ov_genai_torch_pickle_loader_tests COMMAND ov_genai_torch_pickle_loader_tests)
+    set_tests_properties(ov_genai_torch_pickle_loader_tests PROPERTIES LABELS "OV_EXT")
 endif()

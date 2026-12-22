@@ -93,7 +93,7 @@ std::vector<PipelineQueuePtr> output_queues(const IBaseModule& mod) {
 
 /// Debugging aid: persist every tensor-valued port of a module that just finished running to
 /// PIPELINE_DUMP_DIR as "<module name>.<input|output>.<port name>.dat", so the module can be
-/// replayed in isolation from a single-module YAML config (the sample loader recognises the
+/// replayed in isolation from a single-module pipeline config (the sample loader recognises the
 /// file format). The direction tag keeps an output port from overwriting a same-named input.
 /// Inputs are read after the run because that is when they still hold exactly the values run()
 /// consumed (prepare_inputs() populates them inside run_with_context()).
@@ -298,7 +298,8 @@ void ModulePipelineImpl::resolve_dynamic_weights(IBaseModule& module) const {
 
 void ModulePipelineImpl::topo_sort() {
     // Kahn's algorithm — produces levels for parallel execution.
-    // Within each level, modules are sorted by parse_index for a stable, YAML-order-preserving result.
+    // Within each level, modules are sorted by parse_index for a stable, declaration-order-preserving result
+    // (both front-ends feed an ordered AST: the JSON one and the legacy .yaml one).
     std::unordered_map<std::string, int> in_degree;
     std::unordered_map<std::string, IBaseModule::PTR> by_name;
 

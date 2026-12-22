@@ -6,9 +6,9 @@
 // This superseded the OLD LoopBeginModule/LoopEndModule pair (which represented a loop as an index
 // INTERVAL over the outer pipeline's topological order, paired by a `loop_begin` name reference)
 // for the same reasons that design was retired:
-//   1. Membership depended on YAML declaration order (same-layer ties were broken by parse_index).
-//   2. The YAML had to inject semantically empty data edges purely to pin down which modules the
-//      scheduler inferred to be "in" the loop.
+//   1. Membership depended on the config's declaration order (same-layer ties were broken by parse_index).
+//   2. The pipeline config had to inject semantically empty data edges purely to pin down which modules
+//      the scheduler inferred to be "in" the loop.
 //   3. Cross-iteration (loop-carried) state was invisible to the engine -- buried in module
 //      private fields, with no reset hook between separate top-level generate() calls.
 //
@@ -17,7 +17,7 @@
 // uses for its tiling sub-pipeline, see init_sub_pipeline()). From the outer pipeline's point of
 // view this is a single, ordinary, acyclic node:
 //   - Loop-body membership is structural: whatever is declared inside the named sub_modules
-//     block, full stop. No dependence on declaration order in the OUTER YAML.
+//     block, full stop. No dependence on declaration order in the OUTER pipeline config.
 //   - No phantom edges: the outer graph only wires this module's real input/output ports.
 //   - Cross-iteration state is an explicit, declared property of this module (`loop_carried`),
 //     not a hidden module-private field, and `reset_between_calls` gives the inner sub-pipeline an
@@ -39,7 +39,7 @@
 // reset_between_calls=true, which is a much higher-cost full rebuild).
 //
 // Undeclared ports are allowed (like LoopBeginModule/LoopEndModule): the port surface comes
-// entirely from the YAML wiring on this module, not a fixed spec.
+// entirely from the wiring of this module in the pipeline config, not a fixed spec.
 
 #pragma once
 

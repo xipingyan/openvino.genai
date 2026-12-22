@@ -209,3 +209,85 @@ TEST_F(DemoScaleAddTest, ConcurrentPipelinesAreIndependent) {
     }
     EXPECT_EQ(failures.load(), 0);
 }
+
+// The legacy .yaml fixture of the same directory is exercised through the isolated YAML front-end. Without it
+// (GENAI_EXT_WITH_LEGACY_YAML=OFF) a .yaml config must fail fast instead of being mis-parsed.
+TEST_F(DemoScaleAddTest, LegacyYamlConfigIsRoutedAndExecuted) {
+    auto dir = make_model_dir("legacy_yaml");
+    const bool legacy_yaml = std::string(GENAI_EXT_WITH_LEGACY_YAML_VALUE) == "ON";
+    if (!legacy_yaml) {
+        auto msg = error_of([&] {
+            ov::genai::dev::GenericPipeline(dir, "CPU", {{"pipeline_config", "openvino_genai_pipeline.yaml"}});
+        });
+        EXPECT_NE(msg.find("GENAI_EXT_WITH_LEGACY_YAML=OFF"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("yaml_to_json.py"), std::string::npos) << msg;
+        return;
+    }
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU", {{"pipeline_config", "openvino_genai_pipeline.yaml"}});
+    auto y = pipe.generate(ov::AnyMap{{"x", make_tensor({0.f, 1.f, -2.f, 0.5f})}}).at("y").as<ov::Tensor>();
+    EXPECT_EQ(to_vector(y), (std::vector<float>{1.f, 3.f, -3.f, 2.f}));
+}
+
+TEST_F(DemoScaleAddTest, LegacyYamlDeclaringLibrariesFailsFast) {
+    const bool legacy_yaml = std::string(GENAI_EXT_WITH_LEGACY_YAML_VALUE) == "ON";
+    if (!legacy_yaml) {
+        GTEST_SKIP() << "GENAI_EXT_WITH_LEGACY_YAML=OFF: no legacy YAML front-end to reject the config";
+    }
+    for (const char* key : {"model_provider_paths", "plugin"}) {
+        std::ifstream in(fs::path(DEMO_FIXTURE_DIR) / "openvino_genai_pipeline.yaml");
+        std::string yaml((std::istreambuf_iterator<char>(in)), {});
+        yaml.insert(yaml.find("global_context"), std::string(key) + ": [/tmp/libevil.so]\n");
+        auto dir = make_model_dir(std::string("legacy_g14_") + key);
+        std::ofstream(dir / "openvino_genai_pipeline.evil.yaml", std::ios::trunc) << yaml;
+        auto msg = error_of([&] {
+            ov::genai::dev::GenericPipeline(dir, "CPU", {{"pipeline_config", "openvino_genai_pipeline.evil.yaml"}});
+        });
+        EXPECT_NE(msg.find(key), std::string::npos) << msg;
+        EXPECT_NE(msg.find("add_extension"), std::string::npos) << msg;
+    }
+}
+
+TEST_F(DemoScaleAddTest, DoublePropertyKeepsFullPrecision) {
+    // GA-14 #1: a typed double property reaches the module params without float-formatting round-trip.
+    const double precise = 0.123456789012345;
+    ov::genai::dev::GenericPipeline pipe(make_model_dir("double"), "CPU",
+                                         {{"scale_add.scale", precise}, {"scale_add.bias", 0.0}});
+    const float y = pipe.generate(ov::AnyMap{{"x", make_tensor({1.f})}}).at("y").as<ov::Tensor>().data<float>()[0];
+    EXPECT_FLOAT_EQ(y, static_cast<float>(precise));
+}
+
+TEST_F(DemoScaleAddTest, DevicePlaceholderIsSubstitutedOnTheParsedAst) {
+    // ${device} is replaced inside string values of the parsed AST, so a device name can never rewrite the config's
+    // structure (a key or a JSON escape). 'device' is a module field the engine reads; a quoted ${device} in a param
+    // must survive verbatim as a plain string, not be dropped or turned into a mapping.
+    const std::string json = R"({
+      "task": "demo_scale_add",
+      "global_context": {"model_type": "demo"},
+      "pipeline_modules": {
+        "pipeline_params": {"type": "ParameterModule", "outputs": [{"name": "x", "type": "OVTensor"}]},
+        "scale_add": {"type": "ScaleAddModule", "device": "${device}",
+          "description": "runs on ${device}",
+          "inputs": [{"name": "x", "type": "OVTensor", "source": "pipeline_params.x"}],
+          "outputs": [{"name": "y", "type": "OVTensor"}],
+          "params": {"scale": 2.0, "bias": 1.0}},
+        "pipeline_result": {"type": "ResultModule",
+          "inputs": [{"name": "y", "type": "OVTensor", "source": "scale_add.y"}]}
+      }
+    })";
+    auto dir = make_model_dir("device_placeholder", json);
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    EXPECT_FLOAT_EQ(pipe.generate(ov::AnyMap{{"x", make_tensor({3.f})}}).at("y").as<ov::Tensor>().data<float>()[0],
+                    7.f);
+    // Substitution happens on every AST string value, keys included, so a ${device} written as a value is replaced.
+    auto msg = error_of([&] {
+        ov::genai::dev::GenericPipeline(make_model_dir("device_bad", R"({
+          "task": "demo_scale_add",
+          "global_context": {"model_type": "demo"},
+          "pipeline_modules": {"only": {"type": "${device}", "device": "${device}"}}
+        })"),
+                                     "CPU");
+    });
+    EXPECT_NE(msg.find("uses unknown type 'CPU'"), std::string::npos)
+        << "the placeholder was not substituted on a string value: " << msg;
+    EXPECT_EQ(msg.find("${device}"), std::string::npos) << msg;
+}
