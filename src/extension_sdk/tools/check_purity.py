@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
-"""Checks the purity rules of the GenAI extension design v4 (G1-G5, G17).
+"""Checks the purity rules of the GenAI extension design v4 (G1-G5, G6/G8/G10, G17).
 
   check_purity.py --genai-tree [--base master]
       G1/G3: every change outside the own directories must be on the whitelist and must only add lines to existing
       files; the top level public headers and existing src/cpp/src files have zero changes (except
       EDITABLE_WHITELIST: utils.cpp, extract_extensions_to_core); nothing outside
       extension_host/ may include it.
+      The changes are read from git (`diff` against BASE and the tracked files only): an untracked workspace file is
+      not part of the change and is not reported. Outside a git checkout (installed tree, tarball) the check reports
+      that it was skipped instead of failing: there is no baseline to compare against there.
   check_purity.py --symbols LIB --baseline FILE
       G2: exports of LIB minus the baseline must be ov::genai::dev:: symbols, or weak ov::Any::Impl<...> template
       artifacts. `FILE` is `nm -D --defined-only -C <master lib>` with the address and type columns removed, sorted.
       Use --write-baseline to create it.
+  check_purity.py --extension-sources
+      G4/G6/G8/G10/G15: source level rules inside src/extension/src, plus the yaml-cpp isolation rule of G-GA-1:
+      only the legacy YAML front-end (entry/legacy_yaml_loader.{hpp,cpp}) may reference YAML:: or yaml-cpp.
 """
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -51,22 +58,46 @@ ADDED_WHITELIST = {
 }
 
 ALLOWED_NEW_EXPORT = re.compile(
-    r"ov::genai::dev::|ov::genai::detail::|ov::genai::extension_sdk::|^(void |std::pair<)?std::|ov::Any::Any<|"
+    r"ov::genai::dev::|ov::genai::extension_sdk::|^(void |std::pair<)?std::|ov::Any::Any<|"
     r"ov::Any::Impl<|guard variable for ov::Any::Impl<|typeinfo (name )?for ov::Any::Impl<|"
     r"typeinfo (name )?for std::(vector|_Vector_base|monostate)"
-)  # dev API plus its weak template instantiations; libopenvino_genai does not hide non-API symbols
+)  # dev API plus its weak template instantiations; libopenvino_genai does not hide non-API symbols.
+# GA-17 #1: `ov::genai::detail::` used to be whitelisted to tolerate leaked host internals. It is not any more: the host
+# layer of the extension lives in `ov::genai::detail` but is compiled into libopenvino_genai, so every such symbol would
+# be a new export. `nm -D -C build/openvino_genai/libopenvino_genai.so | grep -c 'ov::genai::detail'` is 0 on this
+# branch, and the check now keeps it that way.
+
+# Only these two files may touch yaml-cpp: the optional legacy front-end is the single place the JSON native engine
+# gets a YAML input from (G-GA-1: everything else must stay YAML free, so that -DGENAI_EXT_WITH_LEGACY_YAML=OFF drops it).
+YAML_ALLOWED = ("entry/legacy_yaml_loader.hpp", "entry/legacy_yaml_loader.cpp")
+YAML_PATTERN = re.compile(r"\bYAML::|yaml-cpp|\byaml\.h\b")
 
 
 def git(*args):
     return subprocess.run(["git", "-C", str(REPO), *args], check=True, capture_output=True, text=True).stdout
 
 
+def git_available():
+    """True when REPO is the top level of a git checkout: the baseline of check_tree only exists there."""
+    if shutil.which("git") is None or not (REPO / ".git").exists():
+        return False
+    probe = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--is-inside-work-tree"],
+                           capture_output=True, text=True)
+    return probe.returncode == 0 and probe.stdout.strip() == "true"
+
+
 def check_tree(base):
     errors = []
-    status = git("diff", "--name-status", "--no-renames", base).splitlines()
-    status += ["A\t" + p for p in git("ls-files", "--others", "--exclude-standard").splitlines()]
+    if not git_available():
+        # An installed tree or a tarball has no baseline: there is nothing to compare, and reporting every file as
+        # untracked would fail the check for a reason the release artifact cannot influence. Say so and skip.
+        print(f"check_tree: skipped, {REPO} is not a git checkout (installed tree or tarball)")
+        return errors
+    # git tracked files and the working tree diff only: an untracked file is not part of the change (GA-17 #1). A new
+    # file the change adds is staged, so it shows up in the diff once `git add` ran, which the commit gate needs anyway.
+    status = git("diff", "--name-status", "--no-renames", base, "--").splitlines()
     numstat = {}
-    for line in git("diff", "--numstat", "--no-renames", base).splitlines():
+    for line in git("diff", "--numstat", "--no-renames", base, "--").splitlines():
         added, deleted, path = line.split("\t")
         numstat[path] = (added, deleted)
     for line in status:
@@ -152,7 +183,7 @@ def check_extension_binary(lib):
 
 
 def check_extension_sources():
-    """G6/G8/G10: source level rules inside src/extension/src."""
+    """G6/G8/G10/G15 plus the yaml-cpp isolation of G-GA-1: source level rules inside src/extension/src."""
     errors = []
     root = REPO / "src/extension/src"
     for path in root.rglob("*"):
@@ -172,6 +203,12 @@ def check_extension_sources():
             errors.append(f"G8: engine / entry file {rel} includes a family")
         if rel.startswith(("engine/", "modules/")) and re.search(r'#\s*include\s+"capabilities/', text):
             errors.append(f"G15: {rel} is below the capability layer but includes it")
+        if rel not in YAML_ALLOWED:
+            for i, line in enumerate(text.splitlines(), 1):
+                if YAML_PATTERN.search(line):
+                    errors.append(
+                        f"G6: {rel}:{i} uses yaml-cpp outside {YAML_ALLOWED[0]} / {YAML_ALLOWED[1]}: {line.strip()}"
+                    )
     return errors
 
 

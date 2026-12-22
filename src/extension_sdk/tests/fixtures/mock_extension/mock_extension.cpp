@@ -15,6 +15,9 @@
 //   MOCK_DEP_SONAME        declares this library as a Runtime extension dependency in the manifest
 //   MOCK_DEP_LINKED        also references a symbol of that library, so it is a DT_NEEDED of this one
 //   MOCK_UNDEFINED_SYMBOL  references a function that nothing provides (RTLD_NOW must reject the load)
+//   MOCK_NAME              manifest `name` (default "mock_extension"); two libraries with the same name are a conflict
+//   MOCK_TARGET_VERSION    manifest `runtime_extension_target_version` (default: field left null)
+//   MOCK_LEGACY_MANIFEST   reports a SPI 1.0 `struct_size` (before the target version field) and leaves it null
 
 #include <cstring>
 #include <filesystem>
@@ -37,6 +40,10 @@
 
 #ifndef MOCK_TASK
 #    define MOCK_TASK "ext_echo"
+#endif
+
+#ifndef MOCK_NAME
+#    define MOCK_NAME "mock_extension"
 #endif
 
 // The OpenVINO entry points below need the OpenVINO developer header above: only the builds that have it export them.
@@ -308,7 +315,12 @@ extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiE
     if (!host || !out || host->struct_size < sizeof(OvGenaiExtensionHostInfo)) {
         return OV_GENAI_EXT_ERR_BAD_ARGS;
     }
+#    ifdef MOCK_LEGACY_MANIFEST
+    // SPI 1.0 manifest: the host must not read the appended target version field of such a manifest.
+    out->struct_size = OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET;
+#    else
     out->struct_size = sizeof(OvGenaiExtensionManifest);
+#    endif
 #    ifdef MOCK_BAD_SPI
     out->spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR + 1;
 #    else
@@ -320,8 +332,11 @@ extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiE
 #    else
     out->abi_tag = ov::genai::extension_sdk::abi_tag();
 #    endif
-    out->name = "mock_extension";
+    out->name = MOCK_NAME;
     out->version = "1";
+#    ifdef MOCK_TARGET_VERSION
+    out->runtime_extension_target_version = MOCK_TARGET_VERSION;
+#    endif
 #    ifdef MOCK_DEP_SONAME
     static const char* const kDeps[] = {MOCK_DEP_SONAME};
     out->runtime_extension_sonames = kDeps;

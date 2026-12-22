@@ -5,9 +5,16 @@
 #include "extension_host/extension_registry.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <limits>
+#include <optional>
+#include <set>
 #include <sstream>
+#include <vector>
 
 #ifdef _WIN32
 #    ifndef NOMINMAX
@@ -20,7 +27,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include "extension_host/canonical_value.hpp"
+#include "extension_host/library_stem.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/version.hpp"
 #include "openvino/genai/version.hpp"
 #include "utils.hpp"
 
@@ -159,16 +169,82 @@ std::filesystem::path resolve_library_path(const std::filesystem::path& path) {
     return path_exists(absolute) ? absolute : path;
 }
 
-// "libfoo.so.2700" -> "libfoo", "foo.dll" -> "foo"
-std::string library_stem(const std::filesystem::path& path) {
-    const std::string name = path.filename().string();
-    for (const char* suffix : {".so", ".dll", ".dylib"}) {
-        const auto pos = name.find(suffix);
-        if (pos != std::string::npos) {
-            return name.substr(0, pos);
+// OpenVINO runtime of this process: the stable numeric macros (the buildNumber of a developer build also carries the
+// commit, e.g. "2026.5.0-23668-174dcd29cff"). Both the runtime extension check below and the version a GenAI extension
+// declares are about major.minor.
+constexpr uint32_t kOpenVinoVersionMajor = OPENVINO_VERSION_MAJOR;
+constexpr uint32_t kOpenVinoVersionMinor = OPENVINO_VERSION_MINOR;
+
+// Its OpenVINO version as a `major.minor[.patch]` tuple for the diagnostics below.
+std::string openvino_version_string() {
+    return std::to_string(kOpenVinoVersionMajor) + "." + std::to_string(kOpenVinoVersionMinor) + "." +
+           std::to_string(OPENVINO_VERSION_PATCH);
+}
+
+// "2026.5" / "2026.5.0" / "2026.5.0-23668-abc" -> {2026, 5, 0}; `patch` stays 0 when the string has no patch part.
+// Parsing stops at the first character that is neither a digit nor a '.' between the numbers, so the build suffix of a
+// developer version is ignored. Returns nullopt when no major.minor pair can be read.
+std::optional<std::vector<uint32_t>> parse_version(const std::string& version) {
+    std::vector<uint32_t> parts;
+    std::size_t pos = 0;
+    while (parts.size() < 3 && pos < version.size()) {
+        std::size_t end = pos;
+        uint64_t number = 0;
+        while (end < version.size() && version[end] >= '0' && version[end] <= '9') {
+            number = number * 10 + static_cast<uint64_t>(version[end] - '0');
+            if (number > std::numeric_limits<uint32_t>::max()) {
+                return std::nullopt;
+            }
+            ++end;
+        }
+        if (end == pos) {
+            return std::nullopt;
+        }
+        parts.push_back(static_cast<uint32_t>(number));
+        pos = end;
+        if (pos < version.size() && version[pos] == '.') {
+            ++pos;  // continue with the next number; a trailing '.' ends the parse with what was read
+            if (pos == version.size()) {
+                break;
+            }
+        } else {
+            break;  // e.g. the '-' of "2026.5.0-23668-..." or a pre-release suffix
         }
     }
-    return name;
+    if (parts.size() < 2) {
+        return std::nullopt;
+    }
+    if (parts.size() < 3) {
+        parts.push_back(0);
+    }
+    return parts;
+}
+
+// Fails unless the OpenVINO runtime of this process can serve the runtime extension target version of the extension.
+// The runtime extension ABI is only guaranteed inside one OpenVINO release series: the same major and at least the
+// minor the extension was built against.
+void validate_runtime_extension_target_version(const std::string& where, const std::string& target) {
+    if (target.empty()) {
+        return;  // the extension does not constrain the OpenVINO runtime
+    }
+    const auto parsed = parse_version(target);
+    OPENVINO_ASSERT(parsed.has_value(),
+                    where,
+                    ": invalid runtime extension target version '",
+                    target,
+                    "' (expected 'major.minor[.patch]', e.g. '",
+                    kOpenVinoVersionMajor,
+                    ".",
+                    kOpenVinoVersionMinor,
+                    "')");
+    const auto& target_version = *parsed;
+    OPENVINO_ASSERT(target_version[0] == kOpenVinoVersionMajor && target_version[1] <= kOpenVinoVersionMinor,
+                    where,
+                    ": built for OpenVINO ",
+                    target,
+                    ", which the OpenVINO runtime of this process (",
+                    openvino_version_string(),
+                    ") cannot serve: the runtime extension ABI is only valid within one OpenVINO release series");
 }
 
 class HostServices final : public extension_sdk::IHostServices {
@@ -210,12 +286,12 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
 
     const std::string where = "GenAI extension '" + path.string() + "'";
     OPENVINO_ASSERT(status == OV_GENAI_EXT_OK, where, ": entry point failed with status ", status);
-    OPENVINO_ASSERT(manifest.struct_size >= sizeof(OvGenaiExtensionManifest),
+    OPENVINO_ASSERT(manifest.struct_size >= OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET,
                     where,
                     ": manifest is too small (",
                     manifest.struct_size,
                     " < ",
-                    sizeof(OvGenaiExtensionManifest),
+                    OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET,
                     ")");
     OPENVINO_ASSERT(manifest.spi_major == OV_GENAI_EXTENSION_SDK_SPI_MAJOR &&
                         manifest.spi_minor <= OV_GENAI_EXTENSION_SDK_SPI_MINOR,
@@ -242,6 +318,11 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
     result->name = manifest.name ? manifest.name : "<unnamed>";
     result->version = manifest.version ? manifest.version : "";
     result->path = path;
+    if (manifest.struct_size >= OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET + sizeof(manifest.runtime_extension_target_version) &&
+        manifest.runtime_extension_target_version != nullptr) {
+        // SPI 1.0 additive field: only read when the extension reports a manifest big enough to hold it.
+        validate_runtime_extension_target_version(where, manifest.runtime_extension_target_version);
+    }
     if (manifest.runtime_extension_count > 0) {
         OPENVINO_ASSERT(manifest.runtime_extension_sonames != nullptr,
                         where,
@@ -295,6 +376,12 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
     return result;
 }
 
+// The name of a manifest only identifies an extension when it was actually declared: the host substitutes a placeholder
+// for an unnamed extension, and two of those are not a conflict.
+bool manifest_name_is_identity(const std::string& name) {
+    return !name.empty() && name != "<unnamed>";
+}
+
 bool has_ov_entry(void* library) {
     return find_symbol(library, kOvQueryEntryName) != nullptr || find_symbol(library, kOvEntryName) != nullptr ||
            find_symbol(library, kOvLegacyEntryName) != nullptr;
@@ -315,9 +402,14 @@ std::string read_pipeline_task(const std::filesystem::path& models_path) {
                     kMaxPipelineConfigBytes,
                     " bytes");
     std::ifstream stream(config, std::ios::binary);
+    OPENVINO_ASSERT(stream.good(), "'", config.string(), "' cannot be opened for reading");
+    const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    // A short read is not a JSON error: assert on the stream state first, so that an I/O failure while reading is
+    // reported as such instead of as "not valid JSON".
+    OPENVINO_ASSERT(!stream.bad(), "'", config.string(), "' cannot be read: ", std::strerror(errno));
     nlohmann::json json;
     try {
-        json = nlohmann::json::parse(stream);
+        json = nlohmann::json::parse(text);
     } catch (const nlohmann::json::exception& e) {
         OPENVINO_THROW("'", config.string(), "' is not valid JSON: ", e.what());
     }
@@ -376,6 +468,20 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     std::vector<std::filesystem::path> ov_paths;  // libraries to register with the Core, in order
     if (genai_entry != nullptr) {
         loaded = handshake(path, library, genai_entry);
+        // Manifest names identify an extension across builds: two different libraries claiming the same name are a
+        // packaging error (a stale copy, a renamed fork) and would make the diagnostics of the router ambiguous.
+        if (manifest_name_is_identity(loaded->name)) {
+            for (const auto& existing : m_extensions) {
+                OPENVINO_ASSERT(existing->name != loaded->name,
+                                "GenAI extension '",
+                                path.string(),
+                                "' declares the name '",
+                                loaded->name,
+                                "' which is already claimed by '",
+                                existing->path.string(),
+                                "'. Load only one of them.");
+            }
+        }
         for (const auto& existing : m_extensions) {
             for (const auto& task : loaded->tasks) {
                 OPENVINO_ASSERT(std::find(existing->tasks.begin(), existing->tasks.end(), task) ==
@@ -511,11 +617,15 @@ std::optional<ov::AnyMap> ExtensionRegistry::export_model(const std::string& mod
         request["dry_run"] = true;
     }
     try {
-        ov::AnyMap report = owner->exporter->export_model(request);
+        // The report comes from the extension library: rebuild every ov::Any wrapper inside the host DSO, exactly as
+        // for the outputs of GenericPipeline, so that the caller holds host owned, canonical values only.
+        ov::AnyMap report = rewrap_outputs(owner->exporter->export_model(request), "report");
         report["ov_extensions"] = ov_extensions;
         return report;
     } catch (const std::exception& e) {
         OPENVINO_THROW("GenAI extension '", owner->path.string(), "': ", e.what());
+    } catch (...) {
+        OPENVINO_THROW("GenAI extension '", owner->path.string(), "': export failed with an unknown exception");
     }
 }
 

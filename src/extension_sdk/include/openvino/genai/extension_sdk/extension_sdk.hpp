@@ -18,10 +18,12 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "openvino/core/any.hpp"
@@ -99,13 +101,16 @@ typedef struct OvGenaiExtensionHostInfo {
     ov::genai::extension_sdk::IHostServices* services;
 } OvGenaiExtensionHostInfo;
 
-/** @brief Manifest filled by the extension. */
+/**
+ * @brief Manifest filled by the extension. Standard layout; fields may only be appended (the host reads only the
+ * fields that fit into the `struct_size` the extension reports).
+ */
 typedef struct OvGenaiExtensionManifest {
     uint32_t struct_size;
     uint32_t spi_major;
     uint32_t spi_minor;
     const char* abi_tag;
-    const char* name;
+    const char* name;     // unique among the loaded extensions: a second library declaring the same name is rejected
     const char* version;
     ov::genai::extension_sdk::IExtensionModule* module;                   // allocated by the extension
     void (*destroy)(ov::genai::extension_sdk::IExtensionModule* module);  // releases `module` inside the extension
@@ -113,7 +118,29 @@ typedef struct OvGenaiExtensionManifest {
     // their path and registers them with the process wide ov::Core.
     const char* const* runtime_extension_sonames;
     uint32_t runtime_extension_count;
+    // Runtime extension target version: the OpenVINO release the declared runtime extensions were built against, in the
+    // `major.minor[.patch]` form of `ov::get_openvino_version().buildNumber` (e.g. "2026.5"). Optional: nullptr or an
+    // empty string means "any version". When it is set the host rejects the extension if the OpenVINO runtime of the
+    // process has a different major, or a minor lower than the target: the runtime extension ABI is only valid inside
+    // one OpenVINO release series. The host reads this field only when `struct_size` reaches it, so an extension built
+    // against the SPI 1.0 manifest (which does not have it) simply leaves it zeroed.
+    const char* runtime_extension_target_version;
 } OvGenaiExtensionManifest;
+
+/**
+ * @brief Offset of the first field that is not part of the SPI 1.0 manifest: an extension may leave everything from
+ * here on zeroed, and the host reads it only when `struct_size` reaches that offset.
+ */
+#define OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET \
+    (offsetof(OvGenaiExtensionManifest, runtime_extension_target_version))
+
+#if defined(__cplusplus)
+static_assert(std::is_standard_layout<OvGenaiExtensionManifest>::value, "Manifest must be standard layout");
+// `runtime_extension_target_version` grows the manifest: it must stay the last field (SPI rule: append only).
+static_assert(offsetof(OvGenaiExtensionManifest, runtime_extension_target_version) >=
+                  offsetof(OvGenaiExtensionManifest, runtime_extension_count) + sizeof(uint32_t),
+              "runtime_extension_target_version must be appended to the manifest");
+#endif
 
 /** @brief Signature of the single symbol exported by an extension. Must not throw. */
 typedef int (*ov_genai_query_extension_fn)(const OvGenaiExtensionHostInfo* host,

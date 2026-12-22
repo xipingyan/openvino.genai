@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -84,6 +85,12 @@ ov::Any canonicalize_any(const ov::Any& value, const std::string& path, const Co
         return ov::Any{};
     }
 
+    // `long` / `unsigned long` are distinct ov::Any alternatives from `long long` / `unsigned long long` (MSVC: 32 bit,
+    // LP64 Unix: 64 bit). On LP64 they are the very same types as int64_t / uint64_t, which the branches below already
+    // cover: skipping them there keeps every ov::Any type reachable exactly once (and the chain a few checks shorter).
+    [[maybe_unused]] constexpr bool kHasDistinctLong = !std::is_same<long, int64_t>::value;
+    [[maybe_unused]] constexpr bool kHasDistinctUnsignedLong = !std::is_same<unsigned long, uint64_t>::value;
+
     // scalars
     if (convert_scalar<bool, bool>(value, out) || convert_scalar<std::string, std::string>(value, out) ||
         convert_scalar<int64_t, int64_t>(value, out) || convert_scalar<int32_t, int64_t>(value, out) ||
@@ -91,6 +98,8 @@ ov::Any canonicalize_any(const ov::Any& value, const std::string& path, const Co
         convert_scalar<long long, int64_t>(value, out) || convert_scalar<uint64_t, uint64_t>(value, out) ||
         convert_scalar<uint32_t, uint64_t>(value, out) || convert_scalar<uint16_t, uint64_t>(value, out) ||
         convert_scalar<uint8_t, uint64_t>(value, out) || convert_scalar<unsigned long long, uint64_t>(value, out) ||
+        (kHasDistinctLong && convert_scalar<long, int64_t>(value, out)) ||
+        (kHasDistinctUnsignedLong && convert_scalar<unsigned long, uint64_t>(value, out)) ||
         convert_scalar<double, double>(value, out) || convert_scalar<float, double>(value, out)) {
         return out;
     }
@@ -106,6 +115,8 @@ ov::Any canonicalize_any(const ov::Any& value, const std::string& path, const Co
         convert_vector<uint32_t, uint64_t>(value, out) || convert_vector<uint16_t, uint64_t>(value, out) ||
         convert_vector<uint8_t, uint64_t>(value, out) ||
         convert_vector<unsigned long long, uint64_t>(value, out) || convert_vector<double, double>(value, out) ||
+        (kHasDistinctLong && convert_vector<long, int64_t>(value, out)) ||
+        (kHasDistinctUnsignedLong && convert_vector<unsigned long, uint64_t>(value, out)) ||
         convert_vector<float, double>(value, out)) {
         return out;
     }

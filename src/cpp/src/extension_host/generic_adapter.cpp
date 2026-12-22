@@ -24,6 +24,10 @@ ExtensionGenericAdapter::ExtensionGenericAdapter(const RouteMatch& route,
         throw;
     } catch (const std::exception& e) {
         OPENVINO_THROW("GenAI extension '", m_extension->name, "': create_runner failed: ", e.what());
+    } catch (...) {
+        // Anything but std::exception (a foreign exception from another runtime, an int, ...) must not cross the ABI
+        // boundary into the host's callers.
+        OPENVINO_THROW("GenAI extension '", m_extension->name, "': create_runner failed with an unknown exception");
     }
     OPENVINO_ASSERT(m_runner != nullptr, "GenAI extension '", m_extension->name, "': create_runner returned null");
 }

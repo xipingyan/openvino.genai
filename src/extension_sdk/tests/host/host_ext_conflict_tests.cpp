@@ -98,3 +98,61 @@ TEST(HostExtensionConflict, SecondCopyOfARegisteredRuntimeExtensionIsRejected) {
     EXPECT_NE(msg.find("second copy"), std::string::npos) << msg;
     std::filesystem::remove_all(copy_dir);
 }
+
+// GA-12 #3: two different libraries declaring one manifest `name` are a packaging error (a stale copy, a fork that kept
+// the name). The rejection happens before any registration, and the first extension keeps working.
+TEST(HostExtensionConflict, DuplicateManifestNameIsRejectedAndLeavesNoState) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok")));
+    const auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_ok_dup_name"));
+    });
+    EXPECT_NE(msg.find("declares the name 'mock_ok'"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("already claimed by"), std::string::npos) << msg;
+    // The name is what is rejected, not the task: the duplicate declares a task nothing else declares.
+    EXPECT_EQ(msg.find("declares task"), std::string::npos) << msg;
+    // The first extension still serves its task, and the rejected one left nothing behind.
+    const auto dir = std::filesystem::temp_directory_path() / ("genai_ext_dup_name_" + std::to_string(current_process_id()));
+    std::filesystem::create_directories(dir);
+    EXPECT_EQ(ov::genai::dev::GenericPipeline("ext_echo", dir, "CPU").task_type(), "ext_echo");
+    const auto msg2 = error_of([&] {
+        ov::genai::dev::GenericPipeline("ext_dup_name", dir, "CPU");
+    });
+    EXPECT_NE(msg2.find("no registered extension declares task 'ext_dup_name'"), std::string::npos) << msg2;
+    std::filesystem::remove_all(dir);
+}
+
+// A distinct name or no name at all is not a conflict: only two declared, equal names are.
+TEST(HostExtensionConflict, DistinctAndEmptyManifestNamesAreAccepted) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok")));
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok_named")));
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok_unnamed")));
+}
+
+// GA-12 #2: `runtime_extension_target_version` is checked against the OpenVINO runtime of the process when it is set.
+TEST(HostExtensionConflict, RuntimeExtensionTargetVersionIsChecked) {
+    // The OpenVINO release of this process: what a matching extension declares, and must be accepted.
+    const std::string matching = MOCK_HOST_OV_VERSION;
+    EXPECT_NE(matching.find('.'), std::string::npos) << matching;
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_target_ok")));
+
+    const auto major = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_target_major"));
+    });
+    EXPECT_NE(major.find("built for OpenVINO 1.0"), std::string::npos) << major;
+    EXPECT_NE(major.find("OpenVINO runtime of this process"), std::string::npos) << major;
+
+    const auto future = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_target_future"));
+    });
+    EXPECT_NE(future.find("built for OpenVINO 2999.0"), std::string::npos) << future;
+
+    const auto garbage = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_target_garbage"));
+    });
+    EXPECT_NE(garbage.find("invalid runtime extension target version 'not-a-version'"), std::string::npos) << garbage;
+}
+
+// A SPI 1.0 manifest does not reach the appended field: the host must not read past the `struct_size` it reports.
+TEST(HostExtensionConflict, TargetVersionOfALegacyManifestIsNotRead) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_legacy_manifest")));
+}
