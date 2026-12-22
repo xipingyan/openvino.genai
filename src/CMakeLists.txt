@@ -93,7 +93,13 @@ if(ENABLE_JS)
 endif()
 
 option(ENABLE_GENAI_EXTENSION "Build GenAI extension library, SDK tests and tools" OFF)
-if(ENABLE_GENAI_EXTENSION)
+
+# Host tests of the extension SDK do not need the extension library: the host layer they exercise is compiled into
+# libopenvino_genai, so they are built and registered whenever tests are enabled (GA-1).
+if(ENABLE_TESTS)
     add_subdirectory(extension_sdk/tests)
+endif()
+
+if(ENABLE_GENAI_EXTENSION)
     add_subdirectory(extension)
 endif()

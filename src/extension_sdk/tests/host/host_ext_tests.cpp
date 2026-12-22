@@ -11,7 +11,11 @@
 #include <map>
 #include <thread>
 #include <vector>
-#include <unistd.h>
+#ifdef _WIN32
+#    include <process.h>  // _getpid: <unistd.h> and getpid() do not exist on Windows
+#else
+#    include <unistd.h>
+#endif
 
 #include "openvino/genai/extensions.hpp"
 #include "openvino/genai/dev/extension_export.hpp"
@@ -21,6 +25,16 @@
 
 namespace {
 
+/// The process id, portable: Windows spells it _getpid() from <process.h>, POSIX getpid() from <unistd.h>. It only
+/// makes the temporary directories of the tests unique per process.
+long current_process_id() {
+#ifdef _WIN32
+    return static_cast<long>(::_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
 std::string mock_path(const std::string& name) {
     return std::string(MOCK_EXT_DIR) + "/" + name + MOCK_EXT_SUFFIX;
 }
@@ -28,7 +42,7 @@ std::string mock_path(const std::string& name) {
 // Creates a model directory whose openvino_genai_pipeline.json names the task of `marker` ("" = no JSON file).
 std::filesystem::path make_model_dir(const std::string& name, const std::string& marker) {
     static const auto root = std::filesystem::temp_directory_path() /
-                             ("genai_ext_host_tests_" + std::to_string(::getpid()));
+                             ("genai_ext_host_tests_" + std::to_string(current_process_id()));
     static const std::map<std::string, std::string> tasks = {{"echo.marker", "ext_echo"},
                                                               {"echo2.marker", "ext_echo2"},
                                                               {"dual.marker", "ext_dual"}};
@@ -108,11 +122,17 @@ TEST_F(HostExtensionTest, AbiTagMismatchIsRejected) {
 }
 
 TEST_F(HostExtensionTest, UndefinedSymbolIsRejectedAtLoadTime) {
+#ifdef _WIN32
+    // The fixture is Unix only (src/extension_sdk/tests/CMakeLists.txt): on Windows an unresolved import fails the
+    // link of the mock itself, so there is no library left to load.
+    GTEST_SKIP() << "mock_undefined_symbol is built only on Unix (--unresolved-symbols=ignore-all)";
+#else
     // RTLD_NOW resolves every symbol in dlopen; RTLD_LAZY would only fail when the function is first called.
     auto msg = error_of([] {
         ov::genai::dev::add_extension(mock_path("mock_undefined_symbol"));
     });
     EXPECT_NE(msg.find("Cannot load extension library"), std::string::npos) << msg;
+#endif
 }
 
 TEST_F(HostExtensionTest, DuplicateTaskIsRejected) {
@@ -484,7 +504,7 @@ TEST_F(HostExtensionTest, ExportIsNulloptForModelTypesNoExtensionDeclares) {
 
 TEST_F(HostExtensionTest, DryRunDescribesTheConversionWithoutWritingAnything) {
     ov::genai::dev::add_extension(mock_path("mock_exporter"));
-    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_dry_run_" + std::to_string(::getpid()));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_dry_run_" + std::to_string(current_process_id()));
     const auto report = ov::genai::dev::export_model_with_extensions(
         "mock_model", "/model", out, ov::AnyMap{{"weight_format", std::string("int8")}}, /*dry_run=*/true);
     ASSERT_TRUE(report.has_value());
@@ -498,7 +518,7 @@ TEST_F(HostExtensionTest, DryRunDescribesTheConversionWithoutWritingAnything) {
 
 TEST_F(HostExtensionTest, ExportRunsInProcessAndReportsTheOpenVinoExtensions) {
     ov::genai::dev::add_extension(mock_path("mock_exporter"));
-    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_export_" + std::to_string(::getpid()));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_export_" + std::to_string(current_process_id()));
     std::filesystem::remove_all(out);
     const auto report = ov::genai::dev::export_model_with_extensions("mock_model", "/model", out);
     ASSERT_TRUE(report.has_value());
@@ -525,7 +545,7 @@ TEST_F(HostExtensionTest, ExtensionRejectingAnOptionFailsWithoutFallback) {
 
 TEST_F(HostExtensionTest, FailedConversionPropagatesTheExtensionError) {
     ov::genai::dev::add_extension(mock_path("mock_exporter"));
-    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_export_fail_" + std::to_string(::getpid()));
+    const auto out = std::filesystem::temp_directory_path() / ("genai_ext_export_fail_" + std::to_string(current_process_id()));
     const auto msg = error_of([&] {
         ov::genai::dev::export_model_with_extensions("mock_model", "/model", out, ov::AnyMap{{"fail_after_write", true}});
     });

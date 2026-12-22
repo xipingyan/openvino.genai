@@ -26,7 +26,9 @@
 #include <vector>
 
 #include "openvino/core/extension.hpp"
-#include "openvino/core/extension_abi.h"  // test only: the OpenVINO side of the dual-entry mocks
+#if defined(HAVE_OV_EXTENSION_ABI)
+#    include "openvino/core/extension_abi.h"  // test only: the OpenVINO side of the dual-entry mocks
+#endif
 #include "openvino/genai/dev/generic_streamer.hpp"  // header only use: GenericStreamerCallback type
 #include "openvino/genai/extension_sdk/extension_sdk.hpp"
 #include "openvino/genai/extension_sdk/generic_pipeline_provider.hpp"
@@ -37,11 +39,33 @@
 #    define MOCK_TASK "ext_echo"
 #endif
 
+// The OpenVINO entry points below need the OpenVINO developer header above: only the builds that have it export them.
+#if !defined(HAVE_OV_EXTENSION_ABI)
+#    ifdef MOCK_OV_CREATE_EXTENSIONS
+#        undef MOCK_OV_CREATE_EXTENSIONS
+#    endif
+#    ifdef MOCK_OV_FAIL
+#        undef MOCK_OV_FAIL
+#    endif
+#    ifdef MOCK_OV_QUERY_ONLY
+#        undef MOCK_OV_QUERY_ONLY
+#    endif
+#endif
+
+// Both functions are DEFINED elsewhere: libmock_rt_ext.dll/.so (MOCK_DEP_LINKED) or nowhere at all
+// (MOCK_UNDEFINED_SYMBOL). Declaring them with OV_GENAI_EXTENSION_EXPORT was wrong twice: __declspec(dllexport) turns a
+// declaration into an export of a symbol this library does not define (a link error on Windows), and a POSIX build has
+// no need for anything but the plain declaration.
+#if defined(_WIN32)
+#    define MOCK_IMPORTED_SYMBOL __declspec(dllimport)
+#else
+#    define MOCK_IMPORTED_SYMBOL
+#endif
 #ifdef MOCK_DEP_LINKED
-extern "C" OV_GENAI_EXTENSION_EXPORT int mock_unrelated_symbol();
+extern "C" MOCK_IMPORTED_SYMBOL int mock_unrelated_symbol();
 #endif
 #ifdef MOCK_UNDEFINED_SYMBOL
-extern "C" OV_GENAI_EXTENSION_EXPORT int mock_function_nobody_provides();
+extern "C" MOCK_IMPORTED_SYMBOL int mock_function_nobody_provides();
 #endif
 
 namespace {

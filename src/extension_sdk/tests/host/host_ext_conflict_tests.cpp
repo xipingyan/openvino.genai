@@ -8,13 +8,27 @@
 
 #include <filesystem>
 #include <fstream>
-#include <unistd.h>
+#ifdef _WIN32
+#    include <process.h>  // _getpid: <unistd.h> and getpid() do not exist on Windows
+#else
+#    include <unistd.h>
+#endif
 
 #include "openvino/genai/dev/extension_export.hpp"
 #include "openvino/genai/dev/extensions.hpp"
 #include "openvino/genai/dev/generic_pipeline.hpp"
 
 namespace {
+
+/// The process id, portable: Windows spells it _getpid() from <process.h>, POSIX getpid() from <unistd.h>. It only
+/// makes the temporary directories of the tests unique per process.
+long current_process_id() {
+#ifdef _WIN32
+    return static_cast<long>(::_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
 
 std::string mock_path(const std::string& name) {
     return std::string(MOCK_EXT_DIR) + "/" + name + MOCK_EXT_SUFFIX;
@@ -52,7 +66,7 @@ TEST(HostExtensionConflict, MissingDependencyIsRejectedAndLeavesNoState) {
         ov::genai::dev::add_extension(mock_path("mock_dep_missing"));
     });
     EXPECT_NE(msg.find("depends on 'libmock_not_loaded.so'"), std::string::npos) << msg;
-    const auto dir = std::filesystem::temp_directory_path() / ("genai_ext_dep_missing_" + std::to_string(::getpid()));
+    const auto dir = std::filesystem::temp_directory_path() / ("genai_ext_dep_missing_" + std::to_string(current_process_id()));
     std::filesystem::create_directories(dir);
     const auto msg2 = error_of([&] {
         ov::genai::dev::GenericPipeline("ext_dep_missing", dir, "CPU");
@@ -66,7 +80,7 @@ TEST(HostExtensionConflict, DependencyIsRegisteredOnceAndExplicitLoadIsIdempoten
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_dep_ok")));
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("libmock_rt_ext")));  // same file: no second registration
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_dep_ok")));
-    const auto dir = std::filesystem::temp_directory_path() / ("genai_ext_dep_ok_" + std::to_string(::getpid()));
+    const auto dir = std::filesystem::temp_directory_path() / ("genai_ext_dep_ok_" + std::to_string(current_process_id()));
     std::filesystem::create_directories(dir);
     EXPECT_EQ(ov::genai::dev::GenericPipeline("ext_dep_ok", dir, "CPU").task_type(), "ext_dep_ok");
     std::filesystem::remove_all(dir);
@@ -74,7 +88,7 @@ TEST(HostExtensionConflict, DependencyIsRegisteredOnceAndExplicitLoadIsIdempoten
 
 TEST(HostExtensionConflict, SecondCopyOfARegisteredRuntimeExtensionIsRejected) {
     ov::genai::dev::add_extension(mock_path("mock_dep_ok"));
-    const auto copy_dir = std::filesystem::temp_directory_path() / ("genai_ext_copy_" + std::to_string(::getpid()));
+    const auto copy_dir = std::filesystem::temp_directory_path() / ("genai_ext_copy_" + std::to_string(current_process_id()));
     std::filesystem::create_directories(copy_dir);
     const auto copy = copy_dir / "libmock_rt_ext.so";
     std::filesystem::copy_file(mock_path("libmock_rt_ext"), copy, std::filesystem::copy_options::overwrite_existing);
