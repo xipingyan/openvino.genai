@@ -160,6 +160,7 @@ private:
         if (v.is<std::string>()) return "string";
         if (v.is<ov::Tensor>()) return "tensor";
         if (v.is<std::vector<int64_t>>()) return "vec_int64";
+        if (v.is<std::vector<uint64_t>>()) return "vec_uint64";
         if (v.is<std::vector<double>>()) return "vec_double";
         if (v.is<std::vector<std::string>>()) return "vec_string";
         if (v.is<ov::AnyMap>()) return "map";

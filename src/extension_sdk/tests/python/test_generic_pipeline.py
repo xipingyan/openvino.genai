@@ -117,6 +117,12 @@ class GenericPipelineTest(unittest.TestCase):
             pipe.generate(m={"deep": object()})
         with self.assertRaisesRegex(TypeError, "inputs must be a dict"):
             pipe.generate([1, 2])
+        # A numpy scalar outside b/u/i/f is not in the canonical set: TypeError naming the dtype, not a lossy narrowing
+        # to double (the previous fallback turned np.complex64 into its real part).
+        with self.assertRaisesRegex(TypeError, "unsupported numpy scalar dtype"):
+            pipe.generate(z=np.complex64(1 + 2j))
+        with self.assertRaisesRegex(TypeError, "unsupported numpy scalar dtype"):
+            pipe.generate(z=np.datetime64("2026-01-01"))
 
     def test_extension_exception_translated(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("throw"), "CPU")
@@ -263,8 +269,13 @@ class GenericPipelineTest(unittest.TestCase):
                             vf=[np.float32(1.5), np.float32(2.5)])
         self.assertEqual(out["type_of_vi"], "vec_int64")
         self.assertEqual(out["vi"], [1, 2])
-        self.assertEqual(out["type_of_vu"], "vec_int64")
-        self.assertEqual(out["vu"], [3, 4])  # a numpy unsigned scalar is a plain int here
+        # An all unsigned list keeps the full uint64 range, exactly like a single np.uint64 scalar (see u above); a signed
+        # element decides the sign of the storage, so a mixed list goes through vector<int64_t> instead.
+        self.assertEqual(out["type_of_vu"], "vec_uint64")
+        self.assertEqual(out["vu"], [3, 4])
+        big = 2**63 + 5  # does not fit int64_t
+        self.assertEqual(pipe.generate(vu=[np.uint64(big)])["vu"], [big])
+        self.assertEqual(pipe.generate(vu=[np.uint64(1), np.int64(2)])["type_of_vu"], "vec_int64")
         self.assertEqual(out["type_of_vf"], "vec_double")
         self.assertEqual(out["vf"], [1.5, 2.5])
 

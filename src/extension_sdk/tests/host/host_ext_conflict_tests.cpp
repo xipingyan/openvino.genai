@@ -99,6 +99,18 @@ TEST(HostExtensionConflict, SecondCopyOfARegisteredRuntimeExtensionIsRejected) {
     std::filesystem::remove_all(copy_dir);
 }
 
+// GA-4/GA-5: dlsym(handle, name) searches the DT_NEEDED closure, so loading mock_dep_ok -- a GenAI extension that links
+// libmock_rt_ext.so, which exports ov_query_runtime_extension -- used to make the host believe mock_dep_ok itself has an
+// OpenVINO entry point, and register it with the Core a second time as an OpenVINO extension. Only an entry point the
+// loaded file defines itself counts; the dependency is still registered, because the manifest declares it.
+TEST(HostExtensionConflict, DependencyEntryPointIsNotAttributedToTheExtension) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_dep_ok")));
+    const auto dir = std::filesystem::temp_directory_path() / ("genai_ext_dep_attr_" + std::to_string(current_process_id()));
+    std::filesystem::create_directories(dir);
+    EXPECT_EQ(ov::genai::dev::GenericPipeline("ext_dep_ok", dir, "CPU").task_type(), "ext_dep_ok");
+    std::filesystem::remove_all(dir);
+}
+
 // GA-12 #3: two different libraries declaring one manifest `name` are a packaging error (a stale copy, a fork that kept
 // the name). The rejection happens before any registration, and the first extension keeps working.
 TEST(HostExtensionConflict, DuplicateManifestNameIsRejectedAndLeavesNoState) {

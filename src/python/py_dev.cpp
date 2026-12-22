@@ -78,16 +78,23 @@ ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx) {
 
 ov::Any numpy_scalar_to_any(const py::handle& scalar) {
     const py::dtype dtype = scalar.attr("dtype");
-    if (dtype.attr("kind").cast<std::string>() == "b") {
+    const std::string kind = dtype.attr("kind").cast<std::string>();
+    if (kind == "b") {
         return ov::Any(scalar.attr("item")().cast<bool>());
     }
-    if (dtype.attr("kind").cast<std::string>() == "u") {
+    if (kind == "u") {
         return ov::Any(scalar.attr("item")().cast<uint64_t>());
     }
-    if (dtype.attr("kind").cast<std::string>() == "i") {
+    if (kind == "i") {
         return ov::Any(scalar.attr("item")().cast<int64_t>());
     }
-    return ov::Any(scalar.attr("item")().cast<double>());  // 'f': every floating width normalizes to double
+    if (kind == "f") {
+        return ov::Any(scalar.attr("item")().cast<double>());  // every floating width normalizes to double
+    }
+    // 'c' (complex), 'O' (object), 'S'/'U' (bytes/str), 'm'/'M' (timedelta/datetime), 'V' (void): none of them is a
+    // canonical scalar, and the previous fallback silently narrowed each of them to a double. TypeError, like every other
+    // value outside the canonical set, so the caller sees the offending type instead of a lossy conversion.
+    throw py::type_error("unsupported numpy scalar dtype for GenericPipeline: " + py::repr(dtype).cast<std::string>());
 }
 
 py::dtype element_type_to_dtype(const ov::element::Type& type) {
@@ -234,7 +241,8 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
         if (n == 0) {
             return ov::Any(std::vector<int64_t>{});
         }
-        bool all_bool = true, all_int = true, all_number = true, all_str = true, all_dict = true, all_tensor = true;
+        bool all_bool = true, all_int = true, all_unsigned = true, all_number = true, all_str = true, all_dict = true,
+             all_tensor = true;
         for (const auto& item : seq) {
             const bool is_numpy_scalar = py::isinstance(item, numpy.attr("generic"));
             const auto scalar_kind = [&]() -> char {
@@ -249,6 +257,10 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
             const bool is_float = scalar_kind == 'f';
             all_bool &= is_bool;
             all_int &= is_int;
+            // A pure unsigned list (numpy uint64 scalars, or none at all: `all_int` already rejects that case) keeps the
+            // full uint64 range, exactly like the single scalar path; mixing it with signed integers would decide the
+            // sign of the storage, so such a list goes through std::vector<int64_t> instead.
+            all_unsigned &= is_int && scalar_kind == 'u';
             all_number &= (is_int || is_float);
             all_str &= py::isinstance<py::str>(item);
             all_dict &= py::isinstance<py::dict>(item);
@@ -256,6 +268,7 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
             all_tensor &= (!is_numpy_scalar && py::isinstance(item, numpy.attr("ndarray"))) || py::isinstance<ov::Tensor>(item);
         }
         if (all_bool) return ov::Any(obj.cast<std::vector<bool>>());
+        if (all_unsigned) return ov::Any(obj.cast<std::vector<uint64_t>>());
         if (all_int) return ov::Any(obj.cast<std::vector<int64_t>>());
         if (all_number) return ov::Any(obj.cast<std::vector<double>>());
         if (all_str) return ov::Any(obj.cast<std::vector<std::string>>());

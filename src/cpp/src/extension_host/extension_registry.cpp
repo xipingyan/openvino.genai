@@ -58,6 +58,12 @@ void* find_symbol(void* library, const char* name) {
     return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(library), name));
 }
 
+// GetProcAddress() already reads the module's own export table (a PE import is a separate thunk, never an export), so
+// the lookup is the ownership check on Windows.
+void* find_own_symbol(void* library, const char* name) {
+    return find_symbol(library, name);
+}
+
 // Path of an already loaded library given by its module name; empty if it is not loaded.
 std::filesystem::path loaded_library_path(const std::string& name) {
     HMODULE handle = GetModuleHandleA(name.c_str());
@@ -96,6 +102,60 @@ void* find_symbol(void* library, const char* name) {
     return dlsym(library, name);
 }
 
+// The link map of `library` itself. RTLD_DI_LINKMAP (glibc) reports the object dlopen() returned a handle for -- never
+// one of its DT_NEEDED dependencies -- which is what module_path() below and the symbol ownership check need.
+//
+// The struct is declared here instead of including <link.h>: glibc spells dlinfo's dladdr-style enumeration `enum { ...
+// RTLD_DI_LINKMAP = 2, ... }`, i.e. without a tag, so the enumerator never reaches the preprocessor and `#ifdef
+// RTLD_DI_LINKMAP` is always false. glibc's <link.h> itself declares `struct link_map` and uses this same spelling for
+// RTLD_DI_LINKMAP, so both spellings name the one type the C library fills in; the two leading members are the ones
+// glibc documents for it (public since 2.3.3, unchanged through 2.39) and neither file is available on other POSIX
+// systems, where RTLD_DI_LINKMAP itself is absent.
+#    if defined(__linux__) || defined(__GLIBC__)
+struct link_map {
+    // Declared as in glibc's <link.h>: it is a pointer, not an integer, because some architectures pack flags into the low
+    // bits of the bias there.
+    char* l_addr;  // the ELF load bias: reinterpret_cast<void*>(l_addr) is the dli_fbase dladdr() reports
+    const char* l_name;
+};
+
+link_map* own_link_map(void* library) {
+    link_map* map = nullptr;
+    if (dlinfo(library, RTLD_DI_LINKMAP, &map) != 0 || map == nullptr) {
+        return nullptr;
+    }
+    return map;
+}
+#    else
+link_map* own_link_map(void* library) {
+    (void) library;
+    return nullptr;
+}
+#    endif
+
+// Base address of `library` itself (its ELF load bias): a symbol defined by this shared object -- and not by one of its
+// DT_NEEDED dependencies -- maps into [l_addr, ...) and therefore carries exactly this dli_fbase.
+void* own_base_address(void* library) {
+    const link_map* map = own_link_map(library);
+    return map == nullptr ? nullptr : reinterpret_cast<void*>(map->l_addr);
+}
+
+// dlopen() lookup, restricted to symbols the library itself defines. `dlsym(handle, name)` searches the whole dependency
+// closure: a GenAI extension that links the Runtime extension resolved `ov_query_runtime_extension` out of
+// libopenvino_runtime_extension.so and was then reported as having its own OpenVINO entry point.
+void* find_own_symbol(void* library, const char* name) {
+    void* symbol = dlsym(library, name);
+    if (symbol == nullptr) {
+        return nullptr;
+    }
+    const void* base = own_base_address(library);
+    Dl_info info{};
+    if (base == nullptr || dladdr(symbol, &info) == 0 || info.dli_fbase != base) {
+        return nullptr;  // defined by a dependency (or the owner cannot be told): not this library's entry point
+    }
+    return symbol;
+}
+
 // Path of an already loaded library given by its soname; empty if it is not loaded. Never loads anything.
 std::filesystem::path loaded_library_path(const std::string& soname) {
     void* handle = dlopen(soname.c_str(), RTLD_NOW | RTLD_NOLOAD);
@@ -104,7 +164,7 @@ std::filesystem::path loaded_library_path(const std::string& soname) {
     }
     void* symbol = nullptr;
     for (const char* name : {kOvQueryEntryName, kOvEntryName, kOvLegacyEntryName}) {
-        symbol = dlsym(handle, name);
+        symbol = find_own_symbol(handle, name);
         if (symbol != nullptr) {
             break;
         }
@@ -118,12 +178,17 @@ std::filesystem::path loaded_library_path(const std::string& soname) {
     return result;
 }
 
-// Canonical path of the file `library` was loaded from. The address of a symbol this library defines maps to that file
-// through dladdr, which is the only POSIX way to learn where a bare name resolved by the loader really lives.
+// Canonical path of the file `library` was loaded from. The link map names the file directly; when the loader reports no
+// name (a handle opened by a relative name glibc kept verbatim, or a system without RTLD_DI_LINKMAP) the address of a
+// symbol this library itself defines maps to that file through dladdr instead.
 std::filesystem::path module_path(void* library) {
+    if (const link_map* map = own_link_map(library); map != nullptr && map->l_name != nullptr &&
+        map->l_name[0] != '\0') {
+        return std::filesystem::path(map->l_name);
+    }
     void* symbol = nullptr;
     for (const char* name : {OV_GENAI_EXTENSION_ENTRY_NAME, kOvQueryEntryName, kOvEntryName, kOvLegacyEntryName}) {
-        symbol = dlsym(library, name);
+        symbol = find_own_symbol(library, name);
         if (symbol != nullptr) {
             break;
         }
@@ -383,8 +448,11 @@ bool manifest_name_is_identity(const std::string& name) {
 }
 
 bool has_ov_entry(void* library) {
-    return find_symbol(library, kOvQueryEntryName) != nullptr || find_symbol(library, kOvEntryName) != nullptr ||
-           find_symbol(library, kOvLegacyEntryName) != nullptr;
+    // Only entry points the library defines itself: dlsym() also reaches the DT_NEEDED dependencies, and a GenAI
+    // extension that links the Runtime extension must not be mistaken for one that provides it.
+    return find_own_symbol(library, kOvQueryEntryName) != nullptr ||
+           find_own_symbol(library, kOvEntryName) != nullptr ||
+           find_own_symbol(library, kOvLegacyEntryName) != nullptr;
 }
 
 // Top level `task` of <models_path>/openvino_genai_pipeline.json; empty if the file does not exist.
@@ -454,7 +522,7 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     if (m_paths.count(path)) {
         return;  // the same file was registered under its canonical path already
     }
-    void* genai_entry = find_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
+    void* genai_entry = find_own_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
     const bool ov_entry = has_ov_entry(library);
     OPENVINO_ASSERT(genai_entry != nullptr || ov_entry,
                     "not an OpenVINO / GenAI extension: '",
