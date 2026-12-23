@@ -8,6 +8,7 @@
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -26,17 +27,21 @@ namespace {
 // takes float, int, std::vector<float>, ...), and its tensors must come back as numpy views, so the dev module keeps its
 // own ov::Any <-> Python conversion (any_to_py / any_map_to_dict below) instead of the generic one of py_utils.cpp.
 //
-// Input conversion. Input tensors are built as non-owning views over the caller's buffers, so their lifetime is bounded
-// by the caller's: a contiguous numpy array is viewed in place, a strided one is copied into `keepalive`, and `keepalive`
-// lives until generate() returns (see the lifetime contract in init_dev() and generic_pipeline.hpp, v5.7 §5.1). The
-// extension only reads the tensors during generate(); it must not keep a copy of the buffer past that call.
+// Input conversion. generate() inputs are built as non-owning views over the caller's buffers, so their lifetime is
+// bounded by the caller's: a contiguous numpy array is viewed in place, a strided one is copied into `keepalive`, and
+// `keepalive` lives until generate() returns (see the lifetime contract in init_dev() and generic_pipeline.hpp). The
+// extension only reads the tensors during generate(); it must not keep a copy of the buffer past that call. Pipeline
+// properties outlive the conversion (see ndarray_to_tensor), so they are copied into owning tensors instead.
 struct InputContext {
     std::vector<py::object> keepalive;
     std::shared_ptr<std::exception_ptr> callback_error = std::make_shared<std::exception_ptr>();
 };
 
-ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx);
-ov::AnyMap dict_to_any_map(const py::dict& dict, InputContext& ctx, const std::string& path);
+ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx, bool owning = false);
+ov::AnyMap dict_to_any_map(const py::dict& dict,
+                           InputContext& ctx,
+                           const std::string& path,
+                           bool owning_tensors = false);
 
 // The numpy dtype <-> ov::element::Type pairs of the canonical tensor set. ndarray_to_tensor below converts the inputs,
 // element_type_to_dtype the output views.
@@ -66,14 +71,29 @@ ov::Any numpy_scalar_to_any(const py::handle& scalar);
 // map branches, so it is declared here and defined after any_to_py.
 py::dict any_map_to_dict(const ov::AnyMap& map);
 
-ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx) {
+// `owning` false: the tensor is a view over `array` (or over the contiguous copy kept in `ctx`), valid only as long as
+// `ctx` and the caller's array are. `owning` true: the bytes are copied into a tensor of its own, which stays valid
+// after `ctx` is gone -- required wherever the tensor outlives the conversion.
+ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx, bool owning) {
     py::array contiguous = py::array::ensure(array, py::array::c_style);
     if (!contiguous) {
         throw py::type_error("cannot convert array to a C-contiguous array");
     }
-    ctx.keepalive.push_back(contiguous);
+    const ov::element::Type element_type = dtype_to_element_type(contiguous.dtype());
     std::vector<size_t> shape(contiguous.shape(), contiguous.shape() + contiguous.ndim());
-    return ov::Tensor(dtype_to_element_type(contiguous.dtype()), ov::Shape(shape), const_cast<void*>(contiguous.data()));
+    const bool empty = contiguous.size() == 0;
+    if (owning) {
+        ov::Tensor tensor(element_type, ov::Shape(shape));
+        if (!empty) {
+            std::memcpy(tensor.data(), contiguous.data(), static_cast<size_t>(contiguous.nbytes()));
+        }
+        return tensor;
+    }
+    if (empty) {
+        return ov::Tensor(element_type, ov::Shape(shape));
+    }
+    ctx.keepalive.push_back(contiguous);
+    return ov::Tensor(element_type, ov::Shape(shape), const_cast<void*>(contiguous.data()));
 }
 
 ov::Any numpy_scalar_to_any(const py::handle& scalar) {
@@ -202,7 +222,9 @@ ov::genai::dev::GenericStreamerCallback wrap_callback(const py::object& callable
     };
 }
 
-ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& path) {
+// `owning` tensors governs numpy arrays nested anywhere in `obj` (see ndarray_to_tensor): properties outlive the
+// conversion, generate() inputs do not.
+ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& path, bool owning_tensors = false) {
     py::module_ numpy = py::module_::import("numpy");
     if (obj.is_none()) {
         return ov::Any{};
@@ -224,7 +246,7 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
         return ov::Any(obj.cast<std::string>());
     }
     if (py::isinstance(obj, numpy.attr("ndarray"))) {
-        return ov::Any(ndarray_to_tensor(obj.cast<py::array>(), ctx));
+        return ov::Any(ndarray_to_tensor(obj.cast<py::array>(), ctx, owning_tensors));
     }
     if (py::isinstance(obj, numpy.attr("generic"))) {
         return numpy_scalar_to_any(obj);
@@ -233,7 +255,7 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
         return ov::Any(obj.cast<ov::Tensor>());
     }
     if (py::isinstance<py::dict>(obj)) {
-        return ov::Any(dict_to_any_map(obj.cast<py::dict>(), ctx, path));
+        return ov::Any(dict_to_any_map(obj.cast<py::dict>(), ctx, path, owning_tensors));
     }
     if (py::isinstance<py::list>(obj) || py::isinstance<py::tuple>(obj)) {
         py::sequence seq = obj.cast<py::sequence>();
@@ -276,14 +298,15 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
             std::vector<ov::AnyMap> maps;
             size_t i = 0;
             for (const auto& item : seq) {
-                maps.push_back(dict_to_any_map(item.cast<py::dict>(), ctx, path + "[" + std::to_string(i++) + "]"));
+                maps.push_back(
+                    dict_to_any_map(item.cast<py::dict>(), ctx, path + "[" + std::to_string(i++) + "]", owning_tensors));
             }
             return ov::Any(std::move(maps));
         }
         if (all_tensor) {
             std::vector<ov::Tensor> tensors;
             for (const auto& item : seq) {
-                tensors.push_back(py_to_any(item, ctx, path).as<ov::Tensor>());
+                tensors.push_back(py_to_any(item, ctx, path, owning_tensors).as<ov::Tensor>());
             }
             return ov::Any(std::move(tensors));
         }
@@ -296,18 +319,20 @@ ov::Any py_to_any(const py::handle& obj, InputContext& ctx, const std::string& p
                          "' (not in the canonical value set)");
 }
 
-ov::AnyMap dict_to_any_map(const py::dict& dict, InputContext& ctx, const std::string& path) {
+ov::AnyMap dict_to_any_map(const py::dict& dict, InputContext& ctx, const std::string& path, bool owning_tensors) {
     ov::AnyMap result;
     for (const auto& item : dict) {
         const std::string key = py::str(item.first).cast<std::string>();
-        result.emplace(key, py_to_any(item.second, ctx, path.empty() ? key : path + "." + key));
+        result.emplace(key, py_to_any(item.second, ctx, path.empty() ? key : path + "." + key, owning_tensors));
     }
     return result;
 }
 
 ov::AnyMap kwargs_to_properties(const py::kwargs& kwargs) {
+    // The properties are handed to the pipeline, which outlives this function: a tensor over the caller's numpy buffer
+    // (or over the contiguous copy in `ctx`, released on return) would dangle. They are copied into owning tensors.
     InputContext ctx;
-    return dict_to_any_map(kwargs, ctx, "properties");
+    return dict_to_any_map(kwargs, ctx, "properties", /*owning_tensors=*/true);
 }
 
 }  // namespace

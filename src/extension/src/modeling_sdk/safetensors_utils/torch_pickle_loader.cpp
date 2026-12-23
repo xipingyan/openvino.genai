@@ -393,37 +393,6 @@ void seal_children(const PValuePtr& container) {
     }
 }
 
-/// True when `target` is `root` itself or hangs anywhere below it. The walk is finite for every tree the unpickler can
-/// have built: a container is sealed as soon as it becomes a child, so no container is ever reachable from itself and a
-/// value shared through the memo is simply visited twice.
-bool reaches(const PValuePtr& root, const PValuePtr& target) {
-    if (root == nullptr) {
-        return false;
-    }
-    std::vector<const PValue*> pending{root.get()};
-    while (!pending.empty()) {
-        const PValue* node = pending.back();
-        pending.pop_back();
-        if (node == target.get()) {
-            return true;
-        }
-        for (const auto& item : node->items) {
-            if (item != nullptr) {
-                pending.push_back(item.get());
-            }
-        }
-        for (const auto& [key, value] : node->kv) {
-            if (key != nullptr) {
-                pending.push_back(key.get());
-            }
-            if (value != nullptr) {
-                pending.push_back(value.get());
-            }
-        }
-    }
-    return false;
-}
-
 class Unpickler {
 public:
     explicit Unpickler(const std::vector<uint8_t>& buf) : m_buf(buf) {
@@ -745,19 +714,18 @@ private:
         auto& target = m_stack[m - 1];
         OPENVINO_ASSERT(target != nullptr && target->kind == PKind::List,
                         "load_torch_checkpoint: APPENDS on a value that is not a list");
-        // A sealed list already hangs from another container: growing it here would either install a cycle (the value
-        // being appended reaches the target) or lift every ancestor's depth out of the tree that was just measured.
+        // A sealed list already is a child of another container, so it has an incoming edge and can no longer grow in
+        // place: growing it here would lift every ancestor's depth out of the tree that was just measured.
+        // The seal is also the whole cycle story: an unsealed target has no incoming edge, so no other value can reach
+        // it and appending anything to it cannot close a cycle. Only the target itself, handed out again by the memo,
+        // would; the identity test below is what refuses that, and it is complete. A transitive reachability walk would
+        // add nothing but a traversal that can be exponential in the depth of a memo-shared DAG.
         OPENVINO_ASSERT(!target->sealed,
                         "load_torch_checkpoint: APPENDS on a list that is already part of another pickle value");
-        // Self-reference in any spelling: the target itself (or a container it already holds through a memo) cannot be
-        // appended to it. The identity test is what makes a cycle impossible even when the memo hands out one node
-        // under two indices.
+        // Self-reference: the target cannot be appended to itself, even when the memo hands it out again under another
+        // index.
         for (size_t k = m; k < m_stack.size(); ++k) {
             OPENVINO_ASSERT(m_stack[k] != target,
-                            "load_torch_checkpoint: APPENDS would make the list contain itself");
-        }
-        for (size_t k = m; k < m_stack.size(); ++k) {
-            OPENVINO_ASSERT(!reaches(m_stack[k], target),
                             "load_torch_checkpoint: APPENDS would make the list contain itself");
         }
         // The list is mutated in place by a later APPENDS, so its depth is recomputed over every child it holds.
@@ -779,15 +747,12 @@ private:
         auto& target = m_stack[m - 1];
         OPENVINO_ASSERT(target != nullptr && target->kind == PKind::Dict,
                         "load_torch_checkpoint: SETITEMS on a value that is not a dict");
-        // Same reasoning as APPENDS: a dict that is already a child of another container is closed for insertion.
+        // Same reasoning as APPENDS: a dict that is already a child of another container is closed for insertion, and an
+        // unsealed dict has no incoming edge, so only the identity test below can catch a self-reference.
         OPENVINO_ASSERT(!target->sealed,
                         "load_torch_checkpoint: SETITEMS on a dict that is already part of another pickle value");
         for (size_t k = m; k < m_stack.size(); ++k) {
             OPENVINO_ASSERT(m_stack[k] != target,
-                            "load_torch_checkpoint: SETITEMS would make the dict its own key or value");
-        }
-        for (size_t k = m; k < m_stack.size(); ++k) {
-            OPENVINO_ASSERT(!reaches(m_stack[k], target),
                             "load_torch_checkpoint: SETITEMS would make the dict its own key or value");
         }
         for (size_t k = m; k < m_stack.size(); k += 2) {

@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -712,15 +713,14 @@ TEST_F(TorchPickleLoaderTest, RejectsSelfReferentialAppend) {
     // to itself. The result is a one-node cycle: releasing it walks the container's children forever.
     expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + "(h" + byte('\0') + "e."), "APPENDS");
     expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + "(h" + byte('\0') + "h" + byte('\0') + "e."), "APPENDS");
-    // Reached through a nested container: `] q\x00 ( ] h\x00 h\x00 e` -- the outer list L1 holds L0 (a child of L0), and
-    // L1 then pushes L0 again to append it to itself. The identity test sees the same node twice, so the cycle is refused
-    // before it exists.
-    expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + "(]h" + byte('\0') + "h" + byte('\0') + "e."), "APPENDS");
+    // `] q\x00 ( ] h\x00 h\x00 e` appends `[L1, L0, L0]` to L0: the memo hands L0 out among the appended values, and
+    // the identity test refuses it.
+    expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + "(]h" + byte('\0') + "h" + byte('\0') + "e."),
+                           "APPENDS");
     // The same shape through a tuple: `] q\x00 ( h\x00 \x85 e` appends `(L0,)` to L0 -- a child of that tuple is the
-    // list itself. The tuple is built fresh, so only the transitive walk (`reaches`) can see it.
-    expect_pickle_rejected(
-        pkl(std::string("]q") + byte('\0') + "(h" + byte('\0') + byte('\x85') + "e."),
-        "APPENDS");
+    // list itself. TUPLE1 seals L0 as the tuple's child, so the sealed-target check of APPENDS refuses the append
+    // before the identity test runs (which would not match anyway: the appended value is the tuple, not L0).
+    expect_pickle_rejected(pkl(std::string("]q") + byte('\0') + "(h" + byte('\0') + byte('\x85') + "e."), "APPENDS");
     // SETITEMS is the dict spelling: `} q\x00 ( ... u .` inserts the dict as its own key and/or as its own value.
     expect_pickle_rejected(pkl(std::string("}q") + byte('\0') + "(h" + byte('\0') + "h" + byte('\0') + "u."), "SETITEMS");
     expect_pickle_rejected(pkl(std::string("}q") + byte('\0') + "(h" + byte('\0') + "Nh" + byte('\0') + "u."), "SETITEMS");
@@ -781,6 +781,33 @@ TEST_F(TorchPickleLoaderTest, AcceptsRepeatedAppendsOnAnUnsealedList) {
     body += ".";
     // The root is a list: the loader reports the wrong root shape, which proves the stream was fully parsed.
     expect_pickle_rejected(body, "expected the archive root to be a state_dict");
+}
+
+TEST_F(TorchPickleLoaderTest, AcceptsMemoSharedDagInLinearTime) {
+    // A ~1.6 KiB stream describes a DAG of 2^128 paths: level 0 is a list, each further level is one more list that
+    // appends the previous level twice (the memo hands the same node out under two stack slots). Any check that walks
+    // the containers reachable from a value without remembering what it has visited enumerates every path, so this
+    // stream used to take hours; the seal makes the walk unnecessary and parsing must stay linear in the stream size.
+    constexpr int kLevels = 128;
+    std::string body = pkl("");
+    body += "]";                   // EMPTY_LIST: level 0
+    body += "q" + byte('\0');      // BINPUT 0
+    for (int level = 1; level < kLevels; ++level) {
+        body += "]";                // EMPTY_LIST: the next level, which appends the previous one twice
+        body += "(h" + byte('\0');  // MARK, BINGET 0, BINGET 0
+        body += "h" + byte('\0');
+        body += "e";                // APPENDS
+        body += "q" + byte('\0');   // BINPUT 0: the new level becomes the shared node
+    }
+    body += ".";  // STOP
+
+    const auto start = std::chrono::steady_clock::now();
+    // The root is a list, not a state_dict: the stream was parsed to the end instead of being refused or hanging. The
+    // assertion below only has to catch a lost 10^5 time regression, so the bound is generous enough for a loaded CI.
+    expect_pickle_rejected(body, "expected the archive root to be a state_dict");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    EXPECT_LT(elapsed.count(), 1000) << "a " << body.size() << " byte memo-shared DAG took " << elapsed.count()
+                                     << " ms to parse";
 }
 
 TEST_F(TorchPickleLoaderTest, RejectsReduceWithoutArguments) {

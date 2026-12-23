@@ -63,6 +63,38 @@ class GenericPipelineTest(unittest.TestCase):
         pipe2 = ov_genai.dev.GenericPipeline("ext_echo", model_dir("props2"), "CPU")
         self.assertEqual(pipe2.task_type(), "ext_echo")
 
+    def test_numpy_property_is_an_owning_tensor(self):
+        """A numpy array passed as a property must not borrow the caller's buffer: the conversion context is gone once
+        the constructor returns, and the pipeline outlives it. Both the top level properties and the arrays nested in
+        one are checked: the extension reads them back after the constructor returned, and the caller's arrays are
+        overwritten in place afterwards, so a borrowed view would echo the new (or the freed) bytes instead of the
+        original ones."""
+        strided = np.arange(16, dtype=np.float32)[::2]
+        contiguous = np.arange(4, dtype=np.float32) + 100.0
+        nested_strided = np.arange(8, dtype=np.float32)[::2]
+        nested_contiguous = np.arange(3, dtype=np.float32) + 200.0
+        original = {name: arr.copy() for name, arr in
+                    [("weights", strided), ("scale", contiguous),
+                     ("cfg.w", nested_strided), ("cfg.c", nested_contiguous)]}
+        pipe = ov_genai.dev.GenericPipeline(model_dir("np_props"), "CPU", weights=strided, scale=contiguous,
+                                            cfg={"w": nested_strided, "c": nested_contiguous}, depth=2)
+        self.assertEqual(pipe.task_type(), "ext_echo")
+        self.assertEqual(pipe.generate()["prop_keys"], ["cfg", "depth", "scale", "weights"])
+
+        # The caller's buffers are reused for other data once the properties have been handed over.
+        for arr in (strided, contiguous, nested_strided, nested_contiguous):
+            arr[:] = -1.0
+        del strided, contiguous, nested_strided, nested_contiguous
+        gc.collect()
+
+        # Every property, top level and nested, still holds the bytes it had when the pipeline was constructed.
+        out = pipe.generate(echo_prop="weights", echo_nested_prop="cfg.w")
+        np.testing.assert_array_equal(out["echo_prop"], original["weights"])
+        np.testing.assert_array_equal(out["echo_nested_prop"], original["cfg.w"])
+        out = pipe.generate(echo_prop="scale", echo_nested_prop="cfg.c")
+        np.testing.assert_array_equal(out["echo_prop"], original["scale"])
+        np.testing.assert_array_equal(out["echo_nested_prop"], original["cfg.c"])
+
     def test_no_provider(self):
         with self.assertRaisesRegex(RuntimeError, "needs a task_type or .openvino_genai_pipeline.json."):
             ov_genai.dev.GenericPipeline(model_dir("none", task=None), "CPU")

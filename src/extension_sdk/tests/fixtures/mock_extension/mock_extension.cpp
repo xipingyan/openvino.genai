@@ -137,6 +137,13 @@ public:
                 // Template of the streamed chunk: each chunk the callback receives starts with a copy of it (keys of
                 // `chunk` are not echoed in `out` either). Without `stream` no chunk is sent, see stream_chunk().
                 continue;
+            } else if (key == "echo_prop" || key == "echo_nested_prop") {
+                // Reads a property the pipeline was constructed with back out of m_props, as the value the runner stored
+                // (for a tensor, the bytes it received at construction), so the caller sees whether those bytes still
+                // hold what they held back then. `echo_prop` names a top level property, `echo_nested_prop` a
+                // "<key>.<sub key>" path into a property holding an ov::AnyMap.
+                const std::string& name = value.as<std::string>();
+                out[key] = key == "echo_prop" ? echo_prop(name) : echo_nested_prop(name);
             } else {
                 out["type_of_" + key] = type_name(value);
                 out[key] = value;
@@ -151,6 +158,34 @@ public:
 
 private:
     using Callback = ov::genai::dev::GenericStreamerCallback;
+
+    // The property itself, by name.
+    ov::Any echo_prop(const std::string& name) const {
+        const auto it = m_props.find(name);
+        if (it == m_props.end()) {
+            throw std::runtime_error("no such property: " + name);
+        }
+        return it->second;
+    }
+
+    // A sub value of a property that holds an ov::AnyMap, by the "<key>.<sub key>" path: the nested-dict counterpart of
+    // echo_prop().
+    ov::Any echo_nested_prop(const std::string& path) const {
+        const auto dot = path.find('.');
+        if (dot == std::string::npos) {
+            throw std::runtime_error("echo_nested_prop needs '<key>.<sub key>': " + path);
+        }
+        const ov::Any parent = echo_prop(path.substr(0, dot));
+        if (!parent.is<ov::AnyMap>()) {
+            throw std::runtime_error("property '" + path.substr(0, dot) + "' is not a map");
+        }
+        const ov::AnyMap& map = parent.as<ov::AnyMap>();
+        const auto it = map.find(path.substr(dot + 1));
+        if (it == map.end()) {
+            throw std::runtime_error("no such nested property: " + path);
+        }
+        return it->second;
+    }
 
     static std::string type_name(const ov::Any& v) {
         if (v.is<int64_t>()) return "int64";

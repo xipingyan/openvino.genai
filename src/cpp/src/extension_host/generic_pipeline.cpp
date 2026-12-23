@@ -28,13 +28,12 @@ public:
          const std::filesystem::path& models_path,
          const std::string& device,
          const ov::AnyMap& properties)
-        : m_properties(load_extensions_property(properties)),
-          m_adapter(detail::ExtensionRegistry::instance().resolve(task, models_path),
+        : m_adapter(detail::ExtensionRegistry::instance().resolve(task, models_path),
                     models_path,
                     device,
-                    m_properties) {}
+                    load_extensions_property(properties)) {}
 
-    ov::AnyMap m_properties;
+    // The runner the adapter creates owns the properties it needs: the pipeline itself keeps no copy of them.
     detail::ExtensionGenericAdapter m_adapter;
 };
 
