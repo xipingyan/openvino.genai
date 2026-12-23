@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/genai/generic_pipeline.hpp"
+#include "openvino/genai/dev/generic_pipeline.hpp"
 
 #include "extension_host/generic_adapter.hpp"
 
 namespace ov {
 namespace genai {
+namespace dev {
 
 class GenericPipeline::Impl {
 public:
@@ -44,5 +45,6 @@ ov::AnyMap GenericPipeline::generate(const ov::AnyMap& inputs) {
     return m_impl->m_adapter.generate(inputs);
 }
 
+}  // namespace dev
 }  // namespace genai
 }  // namespace ov

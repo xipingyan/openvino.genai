@@ -9,7 +9,9 @@
 #include <string>
 
 #include "engine/core/pipeline_impl.hpp"
-#include "openvino/genai/extension/extension_spi.hpp"
+#include "openvino/genai/extension_sdk/extension_sdk.hpp"
+#include "openvino/genai/extension_sdk/generic_pipeline_provider.hpp"
+#include "openvino/genai/extension_sdk/model_exporter.hpp"
 #include "pipeline/engine/registry/module_factory.hpp"
 
 namespace ov {
@@ -18,12 +20,12 @@ namespace pipeline {
 namespace ext {
 
 /// Builds a YAML pipeline from a model directory and serves it as an IGenericRunner.
-class PipelineRunner final : public spi::IGenericRunner {
+class PipelineRunner final : public extension_sdk::IGenericRunner {
 public:
     PipelineRunner(const std::filesystem::path& models_path,
                    const std::string& device,
                    const ov::AnyMap& properties,
-                   spi::IHostServices& host,
+                   extension_sdk::IHostServices& host,
                    std::shared_ptr<ov::pipeline::ModuleFactory> factory);
 
     ov::AnyMap generate(const ov::AnyMap& canonical_inputs) override;

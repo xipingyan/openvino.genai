@@ -44,7 +44,7 @@ struct FlashvsrExportPlan {
 /// support.
 FlashvsrExportPlan plan_flashvsr_export(const ov::AnyMap& request);
 
-/// The conversion report (see spi::IModelExporter::export_model) of a plan.
+/// The conversion report (see extension_sdk::IModelExporter::export_model) of a plan.
 ov::AnyMap flashvsr_export_report(const FlashvsrExportPlan& plan);
 
 }  // namespace ext

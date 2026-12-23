@@ -19,7 +19,7 @@ namespace genai {
 namespace pipeline {
 namespace ext {
 
-ComposablePipelineProvider::ComposablePipelineProvider(spi::IHostServices* host,
+ComposablePipelineProvider::ComposablePipelineProvider(extension_sdk::IHostServices* host,
                                                        const std::vector<FamilyDescriptor>& families)
     : m_host(host),
       m_families(families) {
@@ -32,30 +32,7 @@ std::vector<std::string> ComposablePipelineProvider::declared_tasks() const {
     return {m_tasks.begin(), m_tasks.end()};
 }
 
-std::string ComposablePipelineProvider::probe(const std::filesystem::path& models_path,
-                                              const std::string& requested_task) const {
-    const auto yaml_path = models_path / "pipeline.yaml";
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(yaml_path, ec)) {
-        return {};
-    }
-    std::string task;
-    try {
-        const YAML::Node root = YAML::LoadFile(yaml_path.string());
-        if (!root.IsMap() || !root["task"] || !root["task"].IsScalar()) {
-            return {};
-        }
-        task = root["task"].as<std::string>();
-    } catch (const YAML::Exception&) {
-        return {};
-    }
-    if (!m_tasks.count(task) || (!requested_task.empty() && requested_task != task)) {
-        return {};
-    }
-    return task;
-}
-
-std::unique_ptr<spi::IGenericRunner> ComposablePipelineProvider::create_runner(
+std::unique_ptr<extension_sdk::IGenericRunner> ComposablePipelineProvider::create_runner(
     const std::string& task,
     const std::filesystem::path& models_path,
     const std::string& device,

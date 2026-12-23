@@ -5,6 +5,7 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -12,13 +13,15 @@
 #include <string>
 #include <vector>
 
-#include "openvino/genai/extension/extension_spi.hpp"
+#include "openvino/genai/extension_sdk/extension_sdk.hpp"
+#include "openvino/genai/extension_sdk/generic_pipeline_provider.hpp"
+#include "openvino/genai/extension_sdk/model_exporter.hpp"
 
 namespace ov {
 namespace genai {
 namespace detail {
 
-/** A GenAI extension that passed the handshake. Owns the library handle and the module created by the extension. */
+/** A GenAI extension that passed the handshake. The library handle is never released (process lifetime). */
 struct LoadedExtension {
     LoadedExtension() = default;
     LoadedExtension(const LoadedExtension&) = delete;
@@ -26,15 +29,16 @@ struct LoadedExtension {
     ~LoadedExtension();
 
     std::filesystem::path path;
-    std::shared_ptr<void> library;  // declared first: destroyed last, after the module
+    void* library = nullptr;
     std::string name;
     std::string version;
-    spi::IExtensionModule* module = nullptr;
-    void (*destroy)(spi::IExtensionModule*) = nullptr;
-    spi::IGenericPipelineProvider* provider = nullptr;
+    extension_sdk::IExtensionModule* module = nullptr;
+    void (*destroy)(extension_sdk::IExtensionModule*) = nullptr;
+    extension_sdk::IGenericPipelineProvider* provider = nullptr;
     std::vector<std::string> tasks;
-    spi::IModelExporter* exporter = nullptr;  // optional capability (SPI 1.1)
-    std::vector<std::string> model_types;     // declared by `exporter`
+    extension_sdk::IModelExporter* exporter = nullptr;  // optional capability
+    std::vector<std::string> model_types;               // declared by `exporter`
+    std::vector<std::string> runtime_extension_sonames;
 };
 
 struct RouteMatch {
@@ -50,10 +54,13 @@ class ExtensionRegistry {
 public:
     static ExtensionRegistry& instance();
 
-    /** Loads a library, runs the GenAI handshake and / or hands it to the OpenVINO Core. Atomic. */
+    /** Loads a library, runs the GenAI handshake and / or hands it to the OpenVINO Core. */
     void add_library(const std::filesystem::path& library_path);
 
-    /** Picks exactly one provider for the request or throws. `requested_task` may be empty. */
+    /**
+     * Picks the extension that declares the task of the request or throws. The task is `requested_task` or, if empty,
+     * the top level `task` of `<models_path>/openvino_genai_pipeline.json`.
+     */
     RouteMatch resolve(const std::string& requested_task, const std::filesystem::path& models_path);
 
     /**
@@ -72,7 +79,8 @@ private:
 
     std::mutex m_mutex;
     std::set<std::filesystem::path> m_paths;
-    std::vector<std::filesystem::path> m_ov_extension_paths;  // loaded libraries with an OpenVINO entry point
+    std::vector<std::filesystem::path> m_ov_extension_paths;  // libraries registered with the OpenVINO Core
+    std::map<std::string, std::filesystem::path> m_ov_stems;  // library name without version -> registered path
     std::vector<std::shared_ptr<LoadedExtension>> m_extensions;
 };
 

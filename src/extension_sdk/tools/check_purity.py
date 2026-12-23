@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
-"""Checks the purity rules of the GenAI extension design (G1, G2, G3).
+"""Checks the purity rules of the GenAI extension design v4 (G1-G5, G17).
 
   check_purity.py --genai-tree [--base master]
-      G1/G3: every change outside src/extension/ and src/cpp/src/extension_host/ must be on the whitelist and
-      must only add lines to existing files; nothing outside extension_host/ may include it.
+      G1/G3: every change outside the own directories must be on the whitelist and must only add lines to existing
+      files; the top level public headers and existing src/cpp/src files have zero changes; nothing outside
+      extension_host/ may include it.
   check_purity.py --symbols LIB --baseline FILE
-      G2: exports of LIB minus the baseline must be GenericPipeline / add_extension members, or weak
-      ov::Any::Impl<...> template artifacts. `FILE` is `nm -D --defined-only -C <master lib>` with the address and
-      type columns removed, sorted. Use --write-baseline to create it.
+      G2: exports of LIB minus the baseline must be ov::genai::dev:: symbols, or weak ov::Any::Impl<...> template
+      artifacts. `FILE` is `nm -D --defined-only -C <master lib>` with the address and type columns removed, sorted.
+      Use --write-baseline to create it.
 """
 
 import argparse
@@ -20,30 +21,34 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 
-OWN_PREFIXES = ("src/extension/", "src/cpp/src/extension_host/")
+OWN_PREFIXES = (
+    "src/extension/",
+    "src/extension_sdk/",
+    "src/cpp/src/extension_host/",
+    "src/cpp/include/openvino/genai/dev/",
+)
 
-# Existing files that may receive additions (design §4.6).
+# Existing files that may receive additions (design section 8).
 MODIFIED_WHITELIST = {
-    "src/cpp/include/openvino/genai/extensions.hpp",
     "src/python/py_openvino_genai.cpp",
     "src/python/openvino_genai/__init__.py",
     "src/python/openvino_genai/py_openvino_genai.pyi",
     "src/CMakeLists.txt",
-    # genai-cli: `--extension` and the call of the extension converter (design section 5.4).
+    # genai-cli: `--extension` and the call of the extension converter.
     "src/python/openvino_genai/_cli/args.py",
     "src/python/openvino_genai/_cli/main.py",
 }
-# New public / binding files outside the own directories.
+# New binding / CLI files outside the own directories.
 ADDED_WHITELIST = {
     "src/python/openvino_genai/_cli/extension_export.py",
-    "src/cpp/include/openvino/genai/generic_pipeline.hpp",
-    "src/cpp/include/openvino/genai/extension/extension_spi.hpp",
-    "src/python/py_generic_pipeline.cpp",
+    "src/python/py_dev.cpp",
 }
 
 ALLOWED_NEW_EXPORT = re.compile(
-    r"GenericPipeline|ov::genai::add_extension|ov::genai::export_model_with_extensions|ov::Any::Impl<|guard variable for ov::Any::Impl<|typeinfo (name )?for ov::Any::Impl<|typeinfo (name )?for std::(vector|_Vector_base|monostate)"
-)
+    r"ov::genai::dev::|ov::genai::detail::|ov::genai::extension_sdk::|^(void |std::pair<)?std::|ov::Any::Any<|"
+    r"ov::Any::Impl<|guard variable for ov::Any::Impl<|typeinfo (name )?for ov::Any::Impl<|"
+    r"typeinfo (name )?for std::(vector|_Vector_base|monostate)"
+)  # dev API plus its weak template instantiations; libopenvino_genai does not hide non-API symbols
 
 
 def git(*args):
@@ -89,6 +94,8 @@ def check_tree(base):
                 r"(extension_host/|openvino/|utils\.hpp$)", m.group(1)
             ):
                 errors.append(f"G3: {path.name}:{i} includes disallowed header {m.group(1)}")
+            if m and re.match(r"openvino/(extension/dev/|core/extension_abi\.h)", m.group(1)):
+                errors.append(f"G3: {path.name}:{i} includes OpenVINO extension developer header {m.group(1)}")
     return errors
 
 
@@ -107,10 +114,10 @@ def check_symbols(lib, baseline):
     base_stripped = {b.strip() for b in base}
     new = {n for n in exports(lib) if n.strip() not in base_stripped}
     errors = [f"G2: unexpected new export: {n}" for n in sorted(new) if not ALLOWED_NEW_EXPORT.search(n)]
-    if not any("add_extension" in n for n in new):
-        errors.append("G2: add_extension is not exported")
-    if not any("GenericPipeline" in n for n in new):
-        errors.append("G2: GenericPipeline is not exported")
+    if not any("ov::genai::dev::add_extension" in n for n in new):
+        errors.append("G2: dev::add_extension is not exported")
+    if not any("dev::GenericPipeline" in n for n in new):
+        errors.append("G2: dev::GenericPipeline is not exported")
     needed = subprocess.run(["readelf", "-d", lib], capture_output=True, text=True).stdout
     if re.search(r"NEEDED.*extension", needed):
         errors.append("G2: host library links an extension library")
@@ -118,8 +125,8 @@ def check_symbols(lib, baseline):
 
 
 ALLOWED_NEEDED = re.compile(
-    r"^(libopenvino\.so.*|libtbb.*\.so.*|libstdc\+\+\.so.*|libgcc_s\.so.*|libc\.so.*|libm\.so.*|"
-    r"ld-linux.*|libpthread.*|libdl.*|librt.*)$"
+    r"^(libopenvino\.so.*|libopenvino_runtime_extension\.so.*|libtbb.*\.so.*|libstdc\+\+\.so.*|libgcc_s\.so.*|libc\.so.*|"
+    r"libm\.so.*|ld-linux.*|libpthread.*|libdl.*|librt.*)$"
 )
 
 
@@ -147,7 +154,7 @@ def check_extension_sources():
         text = path.read_text(errors="ignore")
         if re.search(r"\bcore(\(\))?\s*(\.|->)\s*set_property\s*\(|\bm_core->set_property|\bget_core\(\)->set_property", text):
             errors.append(f"G10: set_property on a shared ov::Core in {rel}")
-        if re.search(r'^\s*#\s*include\s+"openvino/genai/(?!extension/|generic_pipeline\.hpp|streamer_base\.hpp)', text, re.M):
+        if re.search(r'^\s*#\s*include\s+"openvino/genai/(?!extension_sdk/|dev/generic_streamer\.hpp|streamer_base\.hpp|version\.hpp)', text, re.M):
             errors.append(f"G4: {rel} includes a genai header that implies linking the host")
         owner = re.match(r"families/([^/]+)/", rel)
         for m in re.finditer(r'#\s*include\s+"families/([^/"]+)/', text):

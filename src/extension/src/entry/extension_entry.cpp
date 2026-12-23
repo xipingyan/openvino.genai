@@ -7,15 +7,17 @@
 #include "entry/composable_provider.hpp"
 #include "entry/model_exporter.hpp"
 #include "families/family_registry.hpp"
-#include "openvino/genai/extension/extension_spi.hpp"
+#include "openvino/genai/extension_sdk/extension_sdk.hpp"
+#include "openvino/genai/extension_sdk/generic_pipeline_provider.hpp"
+#include "openvino/genai/extension_sdk/model_exporter.hpp"
 
 namespace {
 
 using namespace ov::genai;
 
-class GenAIExtensionModule final : public spi::IExtensionModule {
+class GenAIExtensionModule final : public extension_sdk::IExtensionModule {
 public:
-    explicit GenAIExtensionModule(spi::IHostServices* host)
+    explicit GenAIExtensionModule(extension_sdk::IHostServices* host)
         : m_provider(host, pipeline::ext::builtin_families()),
           m_exporter(pipeline::ext::builtin_families(), host) {}
 
@@ -23,12 +25,12 @@ public:
         return "openvino_genai_extension";
     }
 
-    void* query_capability(spi::CapabilityId id) noexcept override {
+    void* query_capability(extension_sdk::CapabilityId id) noexcept override {
         switch (id) {
-        case spi::CapabilityId::GenericPipelineProvider:
-            return static_cast<spi::IGenericPipelineProvider*>(&m_provider);
-        case spi::CapabilityId::ModelExporter:
-            return m_exporter.empty() ? nullptr : static_cast<spi::IModelExporter*>(&m_exporter);
+        case extension_sdk::CapabilityId::GenericPipelineProvider:
+            return static_cast<extension_sdk::IGenericPipelineProvider*>(&m_provider);
+        case extension_sdk::CapabilityId::ModelExporter:
+            return m_exporter.empty() ? nullptr : static_cast<extension_sdk::IModelExporter*>(&m_exporter);
         default:
             return nullptr;
         }
@@ -47,17 +49,25 @@ extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiE
         return OV_GENAI_EXT_ERR_BAD_ARGS;
     }
     out->struct_size = sizeof(OvGenaiExtensionManifest);
-    out->spi_major = OV_GENAI_EXTENSION_SPI_MAJOR;
-    out->spi_minor = OV_GENAI_EXTENSION_SPI_MINOR;
-    out->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();
+    out->spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR;
+    out->spi_minor = OV_GENAI_EXTENSION_SDK_SPI_MINOR;
+    out->abi_tag = extension_sdk::abi_tag();
     out->name = "openvino_genai_extension";
     out->version = "1";
+#ifdef GENAI_EXT_RUNTIME_EXTENSION_SONAME
+    static const char* const kRuntimeExtensionSonames[] = {GENAI_EXT_RUNTIME_EXTENSION_SONAME};
+    out->runtime_extension_sonames = kRuntimeExtensionSonames;
+    out->runtime_extension_count = 1;
+#else
+    out->runtime_extension_sonames = nullptr;
+    out->runtime_extension_count = 0;
+#endif
     try {
         out->module = new GenAIExtensionModule(host->services);
     } catch (...) {
         return OV_GENAI_EXT_ERR_INTERNAL;
     }
-    out->destroy = [](spi::IExtensionModule* module) {
+    out->destroy = [](extension_sdk::IExtensionModule* module) {
         delete static_cast<GenAIExtensionModule*>(module);
     };
     return OV_GENAI_EXT_OK;

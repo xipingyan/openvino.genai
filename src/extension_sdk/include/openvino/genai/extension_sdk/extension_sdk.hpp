@@ -1,0 +1,122 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+/**
+ * @file extension_sdk.hpp
+ * @brief Handshake and root interfaces between the OpenVINO GenAI host (libopenvino_genai) and a GenAI extension.
+ *
+ * A GenAI extension library exports exactly one C symbol, `ov_genai_query_extension`. The host calls it right after
+ * `dlopen(RTLD_NOW | RTLD_LOCAL)`, validates the returned manifest and then talks to the extension only through the
+ * pure virtual interfaces of this SDK. The extension must not link against libopenvino_genai. It may link
+ * libopenvino_runtime_extension (and only use its developer API headers) and declares that dependency in the manifest
+ * so the host registers it with the process wide ov::Core.
+ *
+ * Rules inside one `spi_major`: virtual interfaces only grow at the end of the vtable; C structs only grow at the end
+ * and are read up to `struct_size`.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "openvino/core/any.hpp"
+#include "openvino/genai/extension_sdk/abi.hpp"
+#include "openvino/runtime/core.hpp"
+
+/** @brief Name of the entry point every GenAI extension library must export. */
+#define OV_GENAI_EXTENSION_ENTRY_NAME "ov_genai_query_extension"
+
+#if defined(_WIN32)
+#    define OV_GENAI_EXTENSION_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#    define OV_GENAI_EXTENSION_EXPORT __attribute__((visibility("default")))
+#else
+#    define OV_GENAI_EXTENSION_EXPORT
+#endif
+
+namespace ov {
+namespace genai {
+namespace extension_sdk {
+
+/** @brief Capability slots an extension module may implement. */
+enum class CapabilityId : uint32_t {
+    GenericPipelineProvider = 1,
+    PipelineProvider = 2,  // reserved, not implemented by the host yet
+    ModelExporter = 3,     // optional: how the extension converts the checkpoints of its models
+};
+
+/** @brief Services the host injects into the extension (host -> extension, one way). */
+class IHostServices {
+public:
+    virtual ~IHostServices() = default;
+
+    /** @brief Process wide ov::Core of the host. Extensions must not call set_property on it. */
+    virtual ov::Core& core() = 0;
+
+    /** @brief Reserved for versioned optional services. Always returns nullptr in SPI 1.0. */
+    virtual const void* query_service(const char* id, uint32_t version) = 0;
+};
+
+/** @brief Root object of an extension library. */
+class IExtensionModule {
+public:
+    virtual ~IExtensionModule() = default;
+
+    virtual const char* name() const noexcept = 0;
+
+    /**
+     * @brief Returns the interface for `id` or nullptr. For GenericPipelineProvider the returned pointer must be an
+     * `IGenericPipelineProvider*` converted to `void*`, for ModelExporter an `IModelExporter*`.
+     */
+    virtual void* query_capability(CapabilityId id) noexcept = 0;
+};
+
+}  // namespace extension_sdk
+}  // namespace genai
+}  // namespace ov
+
+extern "C" {
+
+typedef enum OvGenaiExtensionStatus {
+    OV_GENAI_EXT_OK = 0,
+    OV_GENAI_EXT_ERR_BAD_ARGS = -1,
+    OV_GENAI_EXT_ERR_INTERNAL = -2,
+    OV_GENAI_EXT_ERR_UNSUPPORTED = -3
+} OvGenaiExtensionStatus;
+
+/** @brief Host description passed to the extension entry point. */
+typedef struct OvGenaiExtensionHostInfo {
+    uint32_t struct_size;
+    uint32_t spi_major;
+    uint32_t spi_minor;
+    const char* abi_tag;
+    const char* genai_version;
+    ov::genai::extension_sdk::IHostServices* services;
+} OvGenaiExtensionHostInfo;
+
+/** @brief Manifest filled by the extension. */
+typedef struct OvGenaiExtensionManifest {
+    uint32_t struct_size;
+    uint32_t spi_major;
+    uint32_t spi_minor;
+    const char* abi_tag;
+    const char* name;
+    const char* version;
+    ov::genai::extension_sdk::IExtensionModule* module;                   // allocated by the extension
+    void (*destroy)(ov::genai::extension_sdk::IExtensionModule* module);  // releases `module` inside the extension
+    // Runtime extensions this library links against (DT_NEEDED). They must already be loaded; the host resolves
+    // their path and registers them with the process wide ov::Core.
+    const char* const* runtime_extension_sonames;
+    uint32_t runtime_extension_count;
+} OvGenaiExtensionManifest;
+
+/** @brief Signature of the single symbol exported by an extension. Must not throw. */
+typedef int (*ov_genai_query_extension_fn)(const OvGenaiExtensionHostInfo* host,
+                                           OvGenaiExtensionManifest* out) noexcept;
+
+}  // extern "C"

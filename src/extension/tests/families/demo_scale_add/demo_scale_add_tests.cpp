@@ -14,8 +14,8 @@
 #include <thread>
 #include <unistd.h>
 
-#include "openvino/genai/extensions.hpp"
-#include "openvino/genai/generic_pipeline.hpp"
+#include "openvino/genai/dev/extensions.hpp"
+#include "openvino/genai/dev/generic_pipeline.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace {
@@ -45,7 +45,7 @@ fs::path make_model_dir(const std::string& name, const std::string& yaml_overrid
         fs::copy_file(entry.path(), dir / entry.path().filename(), fs::copy_options::overwrite_existing);
     }
     if (!yaml_override.empty()) {
-        std::ofstream(dir / "pipeline.yaml", std::ios::trunc) << yaml_override;
+        std::ofstream(dir / "openvino_genai_pipeline.json", std::ios::trunc) << yaml_override;
     }
     return dir;
 }
@@ -63,7 +63,7 @@ std::string error_of(F&& f) {
 class DemoScaleAddTest : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
-        ov::genai::add_extension(fs::path(GENAI_EXT_LIBRARY));
+        ov::genai::dev::add_extension(fs::path(GENAI_EXT_LIBRARY));
     }
     static void TearDownTestSuite() {
         fs::remove_all(temp_root());
@@ -73,21 +73,27 @@ protected:
 }  // namespace
 
 TEST_F(DemoScaleAddTest, AddExtensionIsIdempotent) {
-    EXPECT_NO_THROW(ov::genai::add_extension(fs::path(GENAI_EXT_LIBRARY)));
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(fs::path(GENAI_EXT_LIBRARY)));
 }
 
 TEST_F(DemoScaleAddTest, RoutesByTaskInPipelineYaml) {
     auto dir = make_model_dir("route");
-    EXPECT_EQ(ov::genai::GenericPipeline(dir, "CPU").task_type(), "demo_scale_add");
-    EXPECT_EQ(ov::genai::GenericPipeline("demo_scale_add", dir, "CPU").task_type(), "demo_scale_add");
+    EXPECT_EQ(ov::genai::dev::GenericPipeline(dir, "CPU").task_type(), "demo_scale_add");
+    EXPECT_EQ(ov::genai::dev::GenericPipeline("demo_scale_add", dir, "CPU").task_type(), "demo_scale_add");
     auto msg = error_of([&] {
-        ov::genai::GenericPipeline("no_such_task", dir, "CPU");
+        ov::genai::dev::GenericPipeline("no_such_task", dir, "CPU");
     });
-    EXPECT_NE(msg.find("no registered extension declares task"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("does not match the task 'demo_scale_add'"), std::string::npos) << msg;
+    auto no_config = temp_root() / "route_no_config";
+    fs::create_directories(no_config);
+    auto msg2 = error_of([&] {
+        ov::genai::dev::GenericPipeline("no_such_task", no_config, "CPU");
+    });
+    EXPECT_NE(msg2.find("no registered extension declares task"), std::string::npos) << msg2;
 }
 
 TEST_F(DemoScaleAddTest, ComputesScaleAdd) {
-    ov::genai::GenericPipeline pipe(make_model_dir("compute"), "CPU");
+    ov::genai::dev::GenericPipeline pipe(make_model_dir("compute"), "CPU");
     auto out = pipe.generate(ov::AnyMap{{"x", make_tensor({0.f, 1.f, -2.f, 0.5f})}});
     EXPECT_EQ(to_vector(out.at("y").as<ov::Tensor>()), (std::vector<float>{1.f, 3.f, -3.f, 2.f}));
 }
@@ -95,7 +101,7 @@ TEST_F(DemoScaleAddTest, ComputesScaleAdd) {
 TEST_F(DemoScaleAddTest, PipelineIsReusableAndOutputsOutliveIt) {
     ov::Tensor first;
     {
-        ov::genai::GenericPipeline pipe(make_model_dir("reuse"), "CPU");
+        ov::genai::dev::GenericPipeline pipe(make_model_dir("reuse"), "CPU");
         first = pipe.generate(ov::AnyMap{{"x", make_tensor({1.f})}}).at("y").as<ov::Tensor>();
         auto second = pipe.generate(ov::AnyMap{{"x", make_tensor({10.f})}}).at("y").as<ov::Tensor>();
         EXPECT_FLOAT_EQ(second.data<float>()[0], 21.f);
@@ -105,65 +111,66 @@ TEST_F(DemoScaleAddTest, PipelineIsReusableAndOutputsOutliveIt) {
 
 TEST_F(DemoScaleAddTest, ModuleParamOverrideAndConfigVariant) {
     auto dir = make_model_dir("props");
-    ov::genai::GenericPipeline overridden(dir, "CPU", {{"scale_add.scale", 3.0}, {"scale_add.bias", int64_t{0}}});
+    ov::genai::dev::GenericPipeline overridden(dir, "CPU", {{"scale_add.scale", 3.0}, {"scale_add.bias", int64_t{0}}});
     EXPECT_FLOAT_EQ(overridden.generate(ov::AnyMap{{"x", make_tensor({2.f})}}).at("y").as<ov::Tensor>().data<float>()[0],
                     6.f);
 
     // LoopModule: y = 2y + 1 applied 3 times with the loop carried feedback y -> x
-    ov::genai::GenericPipeline loop(dir, "CPU", {{"pipeline_config", "pipeline_loop.yaml"}});
+    ov::genai::dev::GenericPipeline loop(dir, "CPU", {{"pipeline_config", "openvino_genai_pipeline.loop.json"}});
     EXPECT_FLOAT_EQ(loop.generate(ov::AnyMap{{"x", make_tensor({0.f})}}).at("y").as<ov::Tensor>().data<float>()[0], 7.f);
 }
 
 TEST_F(DemoScaleAddTest, CacheDirShorthandIsAccepted) {
-    EXPECT_NO_THROW(ov::genai::GenericPipeline(make_model_dir("cachedir"), "CPU", {{"cache_dir", "./c"}}));
+    EXPECT_NO_THROW(ov::genai::dev::GenericPipeline(make_model_dir("cachedir"), "CPU", {{"cache_dir", "./c"}}));
 }
 
 TEST_F(DemoScaleAddTest, UnknownPropertiesAreRejected) {
     auto dir = make_model_dir("badprops");
     auto msg = error_of([&] {
-        ov::genai::GenericPipeline(dir, "CPU", {{"bogus", 1}});
+        ov::genai::dev::GenericPipeline(dir, "CPU", {{"bogus", 1}});
     });
     EXPECT_NE(msg.find("unknown property 'bogus'"), std::string::npos) << msg;
     auto msg2 = error_of([&] {
-        ov::genai::GenericPipeline(dir, "CPU", {{"nomodule.scale", 1}});
+        ov::genai::dev::GenericPipeline(dir, "CPU", {{"nomodule.scale", 1}});
     });
     EXPECT_NE(msg2.find("no module 'nomodule'"), std::string::npos) << msg2;
     auto msg3 = error_of([&] {
-        ov::genai::GenericPipeline(dir, "CPU", {{"pipeline_config", "missing.yaml"}});
+        ov::genai::dev::GenericPipeline(dir, "CPU", {{"pipeline_config", "missing.json"}});
     });
-    EXPECT_NE(msg3.find("missing.yaml"), std::string::npos) << msg3;
+    EXPECT_NE(msg3.find("missing.json"), std::string::npos) << msg3;
 }
 
-TEST_F(DemoScaleAddTest, YamlMayNotDeclareLibraries) {
-    std::ifstream in(fs::path(DEMO_FIXTURE_DIR) / "pipeline.yaml");
-    std::string yaml((std::istreambuf_iterator<char>(in)), {});
-    auto dir = make_model_dir("g14", "model_provider_paths: [/tmp/libevil.so]\n" + yaml);
+TEST_F(DemoScaleAddTest, PipelineJsonMayNotDeclareLibraries) {
+    std::ifstream in(fs::path(DEMO_FIXTURE_DIR) / "openvino_genai_pipeline.json");
+    std::string json((std::istreambuf_iterator<char>(in)), {});
+    json.insert(json.find('{') + 1, "\"model_provider_paths\": [\"/tmp/libevil.so\"],");
+    auto dir = make_model_dir("g14", json);
     auto msg = error_of([&] {
-        ov::genai::GenericPipeline(dir, "CPU");
+        ov::genai::dev::GenericPipeline(dir, "CPU");
     });
     EXPECT_NE(msg.find("model_provider_paths"), std::string::npos) << msg;
     EXPECT_NE(msg.find("add_extension"), std::string::npos) << msg;
 }
 
-TEST_F(DemoScaleAddTest, DirectoryWithoutPipelineYamlIsNotClaimed) {
+TEST_F(DemoScaleAddTest, DirectoryWithoutPipelineJsonNeedsATask) {
     const fs::path dir = temp_root() / "empty";
     fs::create_directories(dir);
     auto msg = error_of([&] {
-        ov::genai::GenericPipeline(dir, "CPU");
+        ov::genai::dev::GenericPipeline(dir, "CPU");
     });
-    EXPECT_NE(msg.find("no registered extension handles"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("needs a task_type or 'openvino_genai_pipeline.json'"), std::string::npos) << msg;
 }
 
-TEST_F(DemoScaleAddTest, UnknownTaskInYamlIsNotClaimed) {
-    auto dir = make_model_dir("othertask", "task: something_else\nglobal_context: {model_type: demo}\n");
+TEST_F(DemoScaleAddTest, UnknownTaskInJsonIsNotClaimed) {
+    auto dir = make_model_dir("othertask", "{\"task\": \"something_else\", \"global_context\": {\"model_type\": \"demo\"}}");
     auto msg = error_of([&] {
-        ov::genai::GenericPipeline(dir, "CPU");
+        ov::genai::dev::GenericPipeline(dir, "CPU");
     });
-    EXPECT_NE(msg.find("no registered extension handles"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("no registered extension declares task 'something_else'"), std::string::npos) << msg;
 }
 
 TEST_F(DemoScaleAddTest, BadInputsFailWithClearErrors) {
-    ov::genai::GenericPipeline pipe(make_model_dir("badinputs"), "CPU");
+    ov::genai::dev::GenericPipeline pipe(make_model_dir("badinputs"), "CPU");
     auto missing = error_of([&] {
         pipe.generate(ov::AnyMap{});
     });
@@ -183,7 +190,7 @@ TEST_F(DemoScaleAddTest, ConcurrentPipelinesAreIndependent) {
     for (int i = 0; i < 4; ++i) {
         threads.emplace_back([&, i] {
             try {
-                ov::genai::GenericPipeline pipe(make_model_dir("thread" + std::to_string(i)), "CPU");
+                ov::genai::dev::GenericPipeline pipe(make_model_dir("thread" + std::to_string(i)), "CPU");
                 for (int j = 0; j < 10; ++j) {
                     auto y = pipe.generate(ov::AnyMap{{"x", make_tensor({static_cast<float>(i)})}})
                                  .at("y")

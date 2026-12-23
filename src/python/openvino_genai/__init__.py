@@ -191,6 +191,7 @@ from .py_openvino_genai import (
     Text2SpeechPipeline,
 )
 
-# Generic pipeline / extensions
-from .py_openvino_genai import GenericPipeline, add_extension
-from .py_openvino_genai import export_model_with_extensions
+# Experimental extension API: openvino_genai.dev
+from .py_openvino_genai import dev
+import sys as _sys
+_sys.modules[__name__ + ".dev"] = dev  # makes `import openvino_genai.dev` work for the pybind submodule

@@ -5,41 +5,34 @@
 #pragma once
 
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <string>
 
 #include "openvino/core/any.hpp"
-#include "openvino/genai/streamer_base.hpp"
+#include "openvino/genai/dev/generic_streamer.hpp"
 #include "openvino/genai/visibility.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace ov {
 namespace genai {
+namespace dev {
 
 /**
- * @brief Streaming callback of GenericPipeline made only of standard types.
- *
- * `chunk` is a canonical AnyMap. Payload keys are defined by the pipeline's task (for example video generation sends
- * `{"video": ov::Tensor}` per chunk and `{"end": true}` at the end). Returning StreamingStatus::STOP or CANCEL asks the
- * pipeline to terminate. The callback is only valid during generate().
- */
-using GenericStreamerCallback = std::function<StreamingStatus(const ov::AnyMap& chunk)>;
-
-/**
- * @brief Task agnostic pipeline served by an extension registered with ov::genai::add_extension().
+ * @brief Experimental. Task agnostic pipeline served by an extension registered with
+ * ov::genai::dev::add_extension().
  *
  * Inputs and outputs of generate() are restricted to the canonical value set: monostate, bool, int64_t, uint64_t,
  * double, std::string, ov::Tensor, std::vector<ov::Tensor>, vectors of bool/int64_t/uint64_t/double/std::string,
  * ov::AnyMap, std::vector<ov::AnyMap> and (inputs only) GenericStreamerCallback. Narrow integers and float are
- * normalized to int64_t / double.
+ * normalized to int64_t / double. Input tensors may borrow caller memory; they are only read during generate().
+ * Output tensors own their memory.
  */
 class OPENVINO_GENAI_EXPORTS GenericPipeline {
 public:
     /**
      * @brief Creates a pipeline for an explicitly named task.
      * @param task_type Task name declared by a registered extension.
-     * @param models_path Model directory understood by the extension.
+     * @param models_path Model directory; if it contains openvino_genai_pipeline.json its `task` must match.
      * @param device Device name, for example "GPU".
      * @param properties Extension specific properties.
      */
@@ -48,7 +41,7 @@ public:
                     const std::string& device,
                     const ov::AnyMap& properties = {});
 
-    /** @brief Creates a pipeline; the task is chosen by the registered extensions from the content of models_path. */
+    /** @brief Creates a pipeline; the task is read from `openvino_genai_pipeline.json` in models_path. */
     GenericPipeline(const std::filesystem::path& models_path,
                     const std::string& device,
                     const ov::AnyMap& properties = {});
@@ -86,5 +79,6 @@ private:
     std::shared_ptr<Impl> m_impl;
 };
 
+}  // namespace dev
 }  // namespace genai
 }  // namespace ov

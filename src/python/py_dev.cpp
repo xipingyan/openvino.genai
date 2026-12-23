@@ -12,8 +12,9 @@
 #include <memory>
 #include <mutex>
 
-#include "openvino/genai/extensions.hpp"
-#include "openvino/genai/generic_pipeline.hpp"
+#include "openvino/genai/dev/extension_export.hpp"
+#include "openvino/genai/dev/extensions.hpp"
+#include "openvino/genai/dev/generic_pipeline.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace py = pybind11;
@@ -89,7 +90,7 @@ ov::Tensor ndarray_to_tensor(const py::array& array, InputContext& ctx) {
     return ov::Tensor(dtype_to_element_type(contiguous.dtype()), ov::Shape(shape), const_cast<void*>(contiguous.data()));
 }
 
-ov::genai::GenericStreamerCallback wrap_callback(const py::object& callable, InputContext& ctx) {
+ov::genai::dev::GenericStreamerCallback wrap_callback(const py::object& callable, InputContext& ctx) {
     auto error = ctx.callback_error;
     // Python objects must only be destroyed with the GIL held.
     auto holder = std::shared_ptr<py::object>(new py::object(callable), [](py::object* obj) {
@@ -267,25 +268,26 @@ ov::AnyMap kwargs_to_properties(const py::kwargs& kwargs) {
 
 }  // namespace
 
-void init_generic_pipeline(py::module_& m) {
+void init_dev(py::module_& main_module) {
+    py::module_ m = main_module.def_submodule("dev", "Experimental extension API (openvino_genai.dev)");
     m.def(
         "add_extension",
         [](const std::filesystem::path& path) {
             py::gil_scoped_release release;
-            ov::genai::add_extension(path);
+            ov::genai::dev::add_extension(path);
         },
         py::arg("library_path"),
         "Loads an OpenVINO runtime extension and / or a GenAI extension library. Repeated calls with the same path are no-ops.");
     m.def(
         "add_extension",
         [](const std::shared_ptr<ov::Extension>& extension) {
-            ov::genai::add_extension(extension);
+            ov::genai::dev::add_extension(extension);
         },
         py::arg("extension"));
     m.def(
         "add_extension",
         [](const std::vector<std::shared_ptr<ov::Extension>>& extensions) {
-            ov::genai::add_extension(extensions);
+            ov::genai::dev::add_extension(extensions);
         },
         py::arg("extensions"));
     m.def(
@@ -300,7 +302,7 @@ void init_generic_pipeline(py::module_& m) {
             std::optional<ov::AnyMap> report;
             {
                 py::gil_scoped_release release;
-                report = ov::genai::export_model_with_extensions(model_type, model_dir, output_dir, props, dry_run);
+                report = ov::genai::dev::export_model_with_extensions(model_type, model_dir, output_dir, props, dry_run);
             }
             if (!report) {
                 return py::none();
@@ -317,7 +319,7 @@ void init_generic_pipeline(py::module_& m) {
         "genai-cli export options by long name with '_'; the extension raises for options it does not support. "
         "dry_run only validates and describes the result.");
 
-    py::class_<ov::genai::GenericPipeline>(m,
+    py::class_<ov::genai::dev::GenericPipeline>(m,
                                            "GenericPipeline",
                                            "Task agnostic pipeline served by an extension loaded with add_extension().")
         .def(py::init([](const std::string& task_type,
@@ -326,7 +328,7 @@ void init_generic_pipeline(py::module_& m) {
                          const py::kwargs& kwargs) {
                  auto props = kwargs_to_properties(kwargs);
                  py::gil_scoped_release release;
-                 return std::make_unique<ov::genai::GenericPipeline>(task_type, models_path, device, props);
+                 return std::make_unique<ov::genai::dev::GenericPipeline>(task_type, models_path, device, props);
              }),
              py::arg("task_type"),
              py::arg("models_path"),
@@ -334,14 +336,14 @@ void init_generic_pipeline(py::module_& m) {
         .def(py::init([](const std::filesystem::path& models_path, const std::string& device, const py::kwargs& kwargs) {
                  auto props = kwargs_to_properties(kwargs);
                  py::gil_scoped_release release;
-                 return std::make_unique<ov::genai::GenericPipeline>(models_path, device, props);
+                 return std::make_unique<ov::genai::dev::GenericPipeline>(models_path, device, props);
              }),
              py::arg("models_path"),
              py::arg("device"))
-        .def("task_type", &ov::genai::GenericPipeline::task_type)
+        .def("task_type", &ov::genai::dev::GenericPipeline::task_type)
         .def(
             "generate",
-            [](ov::genai::GenericPipeline& pipe, const py::object& inputs, const py::kwargs& kwargs) {
+            [](ov::genai::dev::GenericPipeline& pipe, const py::object& inputs, const py::kwargs& kwargs) {
                 InputContext ctx;
                 ov::AnyMap in;
                 if (!inputs.is_none()) {

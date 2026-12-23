@@ -4,14 +4,15 @@
 
 // Minimal GenAI extension used by the host tests. Behavior is selected at compile time:
 //   MOCK_TASK              task name served (default "ext_echo")
-//   MOCK_MARKER            file that must exist in models_path for probe() to claim it (default "echo.marker")
-//   MOCK_PROBE_ALL         probe() claims every directory (routing conflict tests)
 //   MOCK_BAD_SPI           reports SPI major + 1
-//   MOCK_BAD_ABI           reports wrong toolchain flags
+//   MOCK_BAD_ABI           reports a wrong abi_tag
 //   MOCK_NO_GENAI_ENTRY    does not export ov_genai_query_extension
 //   MOCK_OV_CREATE_EXTENSIONS  also exports the OpenVINO `create_extensions` entry (empty list)
 //   MOCK_OV_FAIL           also exports `ov_create_runtime_extensions` that fails the OpenVINO handshake
 //   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
+//   MOCK_DEP_SONAME        declares this library as a Runtime extension dependency in the manifest
+//   MOCK_DEP_LINKED        also references a symbol of that library, so it is a DT_NEEDED of this one
+//   MOCK_UNDEFINED_SYMBOL  references a function that nothing provides (RTLD_NOW must reject the load)
 
 #include <cstring>
 #include <filesystem>
@@ -23,20 +24,27 @@
 #include <vector>
 
 #include "openvino/core/extension.hpp"
-#include "openvino/genai/extension/extension_spi.hpp"
-#include "openvino/genai/generic_pipeline.hpp"  // header only use: GenericStreamerCallback type
+#include "openvino/core/extension_abi.h"  // test only: the OpenVINO side of the dual-entry mocks
+#include "openvino/genai/dev/generic_streamer.hpp"  // header only use: GenericStreamerCallback type
+#include "openvino/genai/extension_sdk/extension_sdk.hpp"
+#include "openvino/genai/extension_sdk/generic_pipeline_provider.hpp"
+#include "openvino/genai/extension_sdk/model_exporter.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 #ifndef MOCK_TASK
 #    define MOCK_TASK "ext_echo"
 #endif
-#ifndef MOCK_MARKER
-#    define MOCK_MARKER "echo.marker"
+
+#ifdef MOCK_DEP_LINKED
+extern "C" OV_GENAI_EXTENSION_EXPORT int mock_unrelated_symbol();
+#endif
+#ifdef MOCK_UNDEFINED_SYMBOL
+extern "C" OV_GENAI_EXTENSION_EXPORT int mock_function_nobody_provides();
 #endif
 
 namespace {
 
-using namespace ov::genai::spi;
+using namespace ov::genai::extension_sdk;
 
 struct NotCanonical {
     int value = 1;
@@ -101,7 +109,7 @@ public:
     }
 
 private:
-    using Callback = ov::genai::GenericStreamerCallback;
+    using Callback = ov::genai::dev::GenericStreamerCallback;
 
     static std::string type_name(const ov::Any& v) {
         if (v.is<int64_t>()) return "int64";
@@ -151,17 +159,6 @@ class EchoProvider final : public IGenericPipelineProvider {
 public:
     std::vector<std::string> declared_tasks() const override {
         return {MOCK_TASK};
-    }
-
-    std::string probe(const std::filesystem::path& models_path, const std::string& requested_task) const override {
-        if (!requested_task.empty() && requested_task != MOCK_TASK) {
-            return {};
-        }
-#ifdef MOCK_PROBE_ALL
-        return MOCK_TASK;
-#else
-        return std::filesystem::exists(models_path / MOCK_MARKER) ? std::string(MOCK_TASK) : std::string{};
-#endif
     }
 
     std::unique_ptr<IGenericRunner> create_runner(const std::string& task,
@@ -219,6 +216,14 @@ public:
 class MockModule final : public IExtensionModule {
 public:
     const char* name() const noexcept override {
+#ifdef MOCK_DEP_LINKED
+        static volatile int sink = mock_unrelated_symbol();  // keeps the DT_NEEDED entry under --as-needed
+        (void)sink;
+#endif
+#ifdef MOCK_UNDEFINED_SYMBOL
+        static volatile int sink2 = mock_function_nobody_provides();
+        (void)sink2;
+#endif
         return "mock_extension_" MOCK_TASK;
     }
     void* query_capability(CapabilityId id) noexcept override {
@@ -250,18 +255,26 @@ extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiE
     }
     out->struct_size = sizeof(OvGenaiExtensionManifest);
 #    ifdef MOCK_BAD_SPI
-    out->spi_major = OV_GENAI_EXTENSION_SPI_MAJOR + 1;
+    out->spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR + 1;
 #    else
-    out->spi_major = OV_GENAI_EXTENSION_SPI_MAJOR;
+    out->spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR;
 #    endif
-    out->spi_minor = OV_GENAI_EXTENSION_SPI_MINOR;
+    out->spi_minor = OV_GENAI_EXTENSION_SDK_SPI_MINOR;
 #    ifdef MOCK_BAD_ABI
-    out->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags() ^ OV_EXT_TOOLCHAIN_CXX11_ABI_MASK;
+    out->abi_tag = "linux-x86_64;gcc-0;cxx11abi=9;genai=0.0";
 #    else
-    out->toolchain_abi_flags = ov_runtime_extension_current_toolchain_flags();
+    out->abi_tag = ov::genai::extension_sdk::abi_tag();
 #    endif
     out->name = "mock_extension";
     out->version = "1";
+#    ifdef MOCK_DEP_SONAME
+    static const char* const kDeps[] = {MOCK_DEP_SONAME};
+    out->runtime_extension_sonames = kDeps;
+    out->runtime_extension_count = 1;
+#    else
+    out->runtime_extension_sonames = nullptr;
+    out->runtime_extension_count = 0;
+#    endif
     try {
         out->module = new MockModule();
     } catch (...) {

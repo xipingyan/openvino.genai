@@ -13,7 +13,7 @@ namespace genai {
 namespace pipeline {
 namespace ext {
 
-ComposableModelExporter::ComposableModelExporter(const std::vector<FamilyDescriptor>& families, spi::IHostServices* host)
+ComposableModelExporter::ComposableModelExporter(const std::vector<FamilyDescriptor>& families, extension_sdk::IHostServices* host)
     : m_host(host) {
     for (const auto& family : families) {
         if (family.export_model == nullptr) {

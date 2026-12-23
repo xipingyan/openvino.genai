@@ -26,7 +26,7 @@ struct FamilyDescriptor {
     void (*register_family)(ov::pipeline::ModuleRegistrar&);
     /// `model_type` values (config.json) of the checkpoints the family's converter converts; empty without one.
     std::vector<std::string> model_types;
-    /// Converts a checkpoint of one of `model_types` (see spi::IModelExporter::export_model), nullptr: no converter.
+    /// Converts a checkpoint of one of `model_types` (see extension_sdk::IModelExporter::export_model), nullptr: no converter.
     ov::AnyMap (*export_model)(ov::Core& core, const ov::AnyMap& request);
 };
 

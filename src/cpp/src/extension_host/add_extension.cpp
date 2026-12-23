@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/genai/extensions.hpp"
+#include "openvino/genai/dev/extension_export.hpp"
+#include "openvino/genai/dev/extensions.hpp"
 
 #include "extension_host/extension_registry.hpp"
 #include "utils.hpp"
 
 namespace ov {
 namespace genai {
+namespace dev {
 
 void add_extension(const std::filesystem::path& library_path) {
     detail::ExtensionRegistry::instance().add_library(library_path);
@@ -30,5 +32,6 @@ std::optional<ov::AnyMap> export_model_with_extensions(const std::string& model_
     return detail::ExtensionRegistry::instance().export_model(model_type, model_dir, output_dir, options, dry_run);
 }
 
+}  // namespace dev
 }  // namespace genai
 }  // namespace ov

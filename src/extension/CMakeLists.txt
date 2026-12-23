@@ -41,7 +41,7 @@ target_include_directories(openvino_genai_extension_engine PUBLIC
     "${GENAI_EXT_ROOT}/src/engine/include"
     "${OpenVINOGenAI_SOURCE_DIR}/src/cpp/include")
 target_link_libraries(openvino_genai_extension_engine PUBLIC openvino::runtime openvino::threading yaml-cpp
-                      nlohmann_json::nlohmann_json)
+                      nlohmann_json::nlohmann_json openvino_genai_extension_sdk)
 set_target_properties(openvino_genai_extension_engine PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
@@ -78,15 +78,19 @@ add_library(openvino_genai_extension SHARED
 target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
 if(GENAI_EXT_WITH_CONVERTER)
     target_include_directories(openvino_genai_extension SYSTEM PRIVATE ${GENAI_EXT_CONVERTER_INCLUDE_DIRS})
-    # ve1 op classes (developer API); the library must be found next to libopenvino at run time (LD_LIBRARY_PATH / RPATH).
+    # ve1 op classes (developer API): linked directly (DT_NEEDED) and declared in the manifest so the host registers the
+    # same library instance with its ov::Core. BUILD_RPATH covers the build tree, INSTALL_RPATH the installed layout.
     target_link_libraries(openvino_genai_extension PRIVATE openvino::runtime::extension)
+    target_compile_definitions(openvino_genai_extension PRIVATE
+        GENAI_EXT_RUNTIME_EXTENSION_SONAME="$<TARGET_SONAME_FILE_NAME:openvino::runtime::extension>")
 endif()
 target_link_libraries(openvino_genai_extension PRIVATE openvino_genai_extension_capabilities
                       openvino_genai_extension_engine)
 set_target_properties(openvino_genai_extension PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/openvino_genai/")
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/openvino_genai/"
+    INSTALL_RPATH "$ORIGIN")
 if(LINUX)
     target_link_options(openvino_genai_extension PRIVATE
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/version_script.map" "LINKER:--exclude-libs,ALL" "LINKER:--no-undefined")

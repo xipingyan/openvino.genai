@@ -13,7 +13,7 @@ namespace genai {
 namespace pipeline {
 namespace ext {
 
-/// The pipeline*.yaml files of the family (file name, content) written next to the IRs of a converted model. They are
+/// The openvino_genai_pipeline*.json files of the family (file name, content) written next to the IRs of a converted model. They are
 /// embedded into the library at build time from families/flashvsr/pipeline_templates/ (see family.cmake).
 const std::vector<std::pair<std::string_view, std::string_view>>& flashvsr_pipeline_templates();
 

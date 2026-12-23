@@ -3,11 +3,11 @@
 
 """Conversion of models with the modeling code of OpenVINO GenAI extensions: ``genai-cli export --extension LIB ...``.
 
-The libraries given with ``--extension`` are loaded with ``openvino_genai.add_extension`` (the OpenVINO runtime extension
-and the GenAI extension, in the order given). A loaded GenAI extension declares the model types (``model_type`` of the
-checkpoint's config.json) it converts and converts them itself, in this process
-(``openvino_genai.export_model_with_extensions``); for every other model ``export_with_extensions`` returns None and
-genai-cli converts the model itself (natively or with optimum-intel).
+The libraries given with ``--extension`` are loaded with ``openvino_genai.dev.add_extension``. A GenAI extension
+registers the OpenVINO runtime extension it links against itself, so usually only the GenAI extension is given. A loaded
+GenAI extension declares the model types (``model_type`` of the checkpoint's config.json) it converts and converts them
+itself, in this process (``openvino_genai.dev.export_model_with_extensions``); for every other model
+``export_with_extensions`` returns None and genai-cli converts the model itself (natively or with optimum-intel).
 
 The options of ``genai-cli export`` the user set are passed to the extension, which accepts the ones it supports and
 rejects the others before it reads a weight. An option the user did not set is not passed: the extension uses its own
@@ -44,7 +44,7 @@ def strip_extension_args(argv: list[str]) -> list[str]:
 def _host():
     import openvino_genai
 
-    return openvino_genai
+    return openvino_genai.dev
 
 
 def _user_options(parser: ArgumentParser, args: Namespace) -> dict:

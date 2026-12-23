@@ -5,6 +5,8 @@
 #include "extension_host/extension_registry.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <fstream>
 #include <sstream>
 
 #ifdef _WIN32
@@ -16,6 +18,8 @@
 #    include <dlfcn.h>
 #endif
 
+#include <nlohmann/json.hpp>
+
 #include "openvino/core/except.hpp"
 #include "openvino/genai/version.hpp"
 #include "utils.hpp"
@@ -26,36 +30,87 @@ namespace detail {
 
 namespace {
 
+constexpr const char* kPipelineConfigName = "openvino_genai_pipeline.json";
+constexpr std::uintmax_t kMaxPipelineConfigBytes = 1u << 20;
+constexpr const char* kOvEntryName = "ov_create_runtime_extensions";
+constexpr const char* kOvLegacyEntryName = "create_extensions";
+
+// Libraries are pinned for the process lifetime: the handle is never released.
 #ifdef _WIN32
-std::shared_ptr<void> open_library(const std::filesystem::path& path) {
+void* open_library(const std::filesystem::path& path) {
     HMODULE handle = LoadLibraryW(path.wstring().c_str());
     OPENVINO_ASSERT(handle != nullptr, "Cannot load extension library '", path.string(), "'");
-    return {reinterpret_cast<void*>(handle), [](void* h) {
-                FreeLibrary(reinterpret_cast<HMODULE>(h));
-            }};
+    return reinterpret_cast<void*>(handle);
 }
 
-void* find_symbol(const std::shared_ptr<void>& library, const char* name) {
-    return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(library.get()), name));
+void* find_symbol(void* library, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(library), name));
+}
+
+// Path of an already loaded library given by its module name; empty if it is not loaded.
+std::filesystem::path loaded_library_path(const std::string& name) {
+    HMODULE handle = GetModuleHandleA(name.c_str());
+    if (handle == nullptr) {
+        return {};
+    }
+    std::wstring buffer(32768, L'\0');
+    const DWORD size = GetModuleFileNameW(handle, buffer.data(), static_cast<DWORD>(buffer.size()));
+    buffer.resize(size);
+    return std::filesystem::path(buffer);
 }
 #else
-std::shared_ptr<void> open_library(const std::filesystem::path& path) {
-    void* handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+void* open_library(const std::filesystem::path& path) {
+    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (handle == nullptr) {
         const char* reason = dlerror();
         OPENVINO_THROW("Cannot load extension library '", path.string(), "': ", reason ? reason : "unknown error");
     }
-    return {handle, [](void* h) {
-                dlclose(h);
-            }};
+    return handle;
 }
 
-void* find_symbol(const std::shared_ptr<void>& library, const char* name) {
-    return dlsym(library.get(), name);
+void* find_symbol(void* library, const char* name) {
+    return dlsym(library, name);
+}
+
+// Path of an already loaded library given by its soname; empty if it is not loaded. Never loads anything.
+std::filesystem::path loaded_library_path(const std::string& soname) {
+    void* handle = dlopen(soname.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    if (handle == nullptr) {
+        return {};
+    }
+    void* symbol = dlsym(handle, kOvEntryName);
+    if (symbol == nullptr) {
+        symbol = dlsym(handle, kOvLegacyEntryName);
+    }
+    std::filesystem::path result;
+    Dl_info info{};
+    if (symbol != nullptr && dladdr(symbol, &info) != 0 && info.dli_fname != nullptr) {
+        result = info.dli_fname;
+    }
+    dlclose(handle);  // only drops the reference taken by dlopen above
+    return result;
 }
 #endif
 
-class HostServices final : public spi::IHostServices {
+std::filesystem::path canonical_path(const std::filesystem::path& path) {
+    std::error_code ec;
+    auto result = std::filesystem::weakly_canonical(path, ec);
+    return ec ? std::filesystem::absolute(path) : result;
+}
+
+// "libfoo.so.2700" -> "libfoo", "foo.dll" -> "foo"
+std::string library_stem(const std::filesystem::path& path) {
+    const std::string name = path.filename().string();
+    for (const char* suffix : {".so", ".dll", ".dylib"}) {
+        const auto pos = name.find(suffix);
+        if (pos != std::string::npos) {
+            return name.substr(0, pos);
+        }
+    }
+    return name;
+}
+
+class HostServices final : public extension_sdk::IHostServices {
 public:
     ov::Core& core() override {
         return utils::singleton_core();
@@ -70,24 +125,16 @@ HostServices& host_services() {
     return services;
 }
 
-std::string hex(uint32_t value) {
-    std::ostringstream ss;
-    ss << "0x" << std::hex << value;
-    return ss.str();
-}
-
 // Runs the handshake. Throws ov::Exception, never leaves a half initialized module behind.
-std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
-                                           const std::shared_ptr<void>& library,
-                                           void* entry_symbol) {
+std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, void* library, void* entry_symbol) {
     static const std::string genai_version = ov::genai::get_version().buildNumber;
-    const uint32_t host_flags = ov_runtime_extension_current_toolchain_flags();
+    const char* host_tag = extension_sdk::abi_tag();
 
     OvGenaiExtensionHostInfo host{};
     host.struct_size = sizeof(host);
-    host.spi_major = OV_GENAI_EXTENSION_SPI_MAJOR;
-    host.spi_minor = OV_GENAI_EXTENSION_SPI_MINOR;
-    host.toolchain_abi_flags = host_flags;
+    host.spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR;
+    host.spi_minor = OV_GENAI_EXTENSION_SDK_SPI_MINOR;
+    host.abi_tag = host_tag;
     host.genai_version = genai_version.c_str();
     host.services = &host_services();
 
@@ -109,23 +156,24 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
                     " < ",
                     sizeof(OvGenaiExtensionManifest),
                     ")");
-    OPENVINO_ASSERT(manifest.spi_major == OV_GENAI_EXTENSION_SPI_MAJOR &&
-                        manifest.spi_minor <= OV_GENAI_EXTENSION_SPI_MINOR,
+    OPENVINO_ASSERT(manifest.spi_major == OV_GENAI_EXTENSION_SDK_SPI_MAJOR &&
+                        manifest.spi_minor <= OV_GENAI_EXTENSION_SDK_SPI_MINOR,
                     where,
                     ": SPI version mismatch, extension ",
                     manifest.spi_major,
                     ".",
                     manifest.spi_minor,
                     " vs host ",
-                    OV_GENAI_EXTENSION_SPI_MAJOR,
+                    OV_GENAI_EXTENSION_SDK_SPI_MAJOR,
                     ".",
-                    OV_GENAI_EXTENSION_SPI_MINOR);
-    OPENVINO_ASSERT(manifest.toolchain_abi_flags == host_flags,
+                    OV_GENAI_EXTENSION_SDK_SPI_MINOR);
+    OPENVINO_ASSERT(manifest.abi_tag != nullptr && std::strcmp(manifest.abi_tag, host_tag) == 0,
                     where,
-                    ": toolchain ABI mismatch, extension flags ",
-                    hex(manifest.toolchain_abi_flags),
-                    " vs host flags ",
-                    hex(host_flags));
+                    ": ABI mismatch, extension '",
+                    manifest.abi_tag ? manifest.abi_tag : "<null>",
+                    "' vs host '",
+                    host_tag,
+                    "'");
     OPENVINO_ASSERT(manifest.module != nullptr && manifest.destroy != nullptr,
                     where,
                     ": manifest has no module or no destroy function");
@@ -133,11 +181,28 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
     result->name = manifest.name ? manifest.name : "<unnamed>";
     result->version = manifest.version ? manifest.version : "";
     result->path = path;
+    if (manifest.runtime_extension_count > 0) {
+        OPENVINO_ASSERT(manifest.runtime_extension_sonames != nullptr,
+                        where,
+                        ": runtime_extension_count > 0 but no sonames");
+        for (uint32_t i = 0; i < manifest.runtime_extension_count; ++i) {
+            OPENVINO_ASSERT(manifest.runtime_extension_sonames[i] != nullptr &&
+                                manifest.runtime_extension_sonames[i][0] != '\0',
+                            where,
+                            ": empty runtime extension soname");
+            result->runtime_extension_sonames.emplace_back(manifest.runtime_extension_sonames[i]);
+        }
+    }
     try {
-        result->provider = static_cast<spi::IGenericPipelineProvider*>(
-            manifest.module->query_capability(spi::CapabilityId::GenericPipelineProvider));
+        result->provider = static_cast<extension_sdk::IGenericPipelineProvider*>(
+            manifest.module->query_capability(extension_sdk::CapabilityId::GenericPipelineProvider));
         OPENVINO_ASSERT(result->provider != nullptr, where, ": does not provide GenericPipelineProvider");
         result->tasks = result->provider->declared_tasks();
+        result->exporter = static_cast<extension_sdk::IModelExporter*>(
+            manifest.module->query_capability(extension_sdk::CapabilityId::ModelExporter));
+        if (result->exporter != nullptr) {
+            result->model_types = result->exporter->declared_model_types();
+        }
     } catch (const ov::Exception&) {
         throw;
     } catch (const std::exception& e) {
@@ -150,36 +215,50 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path,
     std::set<std::string> unique(result->tasks.begin(), result->tasks.end());
     OPENVINO_ASSERT(unique.size() == result->tasks.size(), where, ": declares a task more than once");
 
-    // Optional capability of SPI >= 1.1: converting the checkpoints of the declared model types.
-    if (manifest.spi_minor >= 1) {
-        try {
-            result->exporter =
-                static_cast<spi::IModelExporter*>(manifest.module->query_capability(spi::CapabilityId::ModelExporter));
-            if (result->exporter != nullptr) {
-                result->model_types = result->exporter->declared_model_types();
-            }
-        } catch (const ov::Exception&) {
-            throw;
-        } catch (const std::exception& e) {
-            OPENVINO_THROW(where, ": ", e.what());
+    if (result->exporter != nullptr) {
+        OPENVINO_ASSERT(!result->model_types.empty(), where, ": ModelExporter declares no model types");
+        for (const auto& model_type : result->model_types) {
+            OPENVINO_ASSERT(!model_type.empty(), where, ": declares an empty model type");
         }
-        if (result->exporter != nullptr) {
-            OPENVINO_ASSERT(!result->model_types.empty(), where, ": ModelExporter declares no model types");
-            for (const auto& model_type : result->model_types) {
-                OPENVINO_ASSERT(!model_type.empty(), where, ": declares an empty model type");
-            }
-            std::set<std::string> unique_types(result->model_types.begin(), result->model_types.end());
-            OPENVINO_ASSERT(unique_types.size() == result->model_types.size(),
-                            where,
-                            ": declares a model type more than once");
-        }
+        std::set<std::string> unique_types(result->model_types.begin(), result->model_types.end());
+        OPENVINO_ASSERT(unique_types.size() == result->model_types.size(),
+                        where,
+                        ": declares a model type more than once");
     }
     return result;
 }
 
-bool has_ov_entry(const std::shared_ptr<void>& library) {
-    return find_symbol(library, OV_RUNTIME_EXTENSION_ENTRY_NAME) != nullptr ||
-           find_symbol(library, "create_extensions") != nullptr;
+bool has_ov_entry(void* library) {
+    return find_symbol(library, kOvEntryName) != nullptr || find_symbol(library, kOvLegacyEntryName) != nullptr;
+}
+
+// Top level `task` of <models_path>/openvino_genai_pipeline.json; empty if the file does not exist.
+std::string read_pipeline_task(const std::filesystem::path& models_path) {
+    const auto config = models_path / kPipelineConfigName;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(config, ec)) {
+        return {};
+    }
+    const auto size = std::filesystem::file_size(config, ec);
+    OPENVINO_ASSERT(!ec && size <= kMaxPipelineConfigBytes,
+                    "'",
+                    config.string(),
+                    "' is unreadable or larger than ",
+                    kMaxPipelineConfigBytes,
+                    " bytes");
+    std::ifstream stream(config, std::ios::binary);
+    nlohmann::json json;
+    try {
+        json = nlohmann::json::parse(stream);
+    } catch (const nlohmann::json::exception& e) {
+        OPENVINO_THROW("'", config.string(), "' is not valid JSON: ", e.what());
+    }
+    OPENVINO_ASSERT(json.is_object() && json.contains("task") && json["task"].is_string() &&
+                        !json["task"].get<std::string>().empty(),
+                    "'",
+                    config.string(),
+                    "' must be a JSON object with a non-empty string field 'task'");
+    return json["task"].get<std::string>();
 }
 
 }  // namespace
@@ -196,18 +275,14 @@ ExtensionRegistry& ExtensionRegistry::instance() {
 }
 
 void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
-    std::error_code ec;
-    std::filesystem::path path = std::filesystem::weakly_canonical(library_path, ec);
-    if (ec) {
-        path = library_path;
-    }
+    const std::filesystem::path path = canonical_path(library_path);
 
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_paths.count(path)) {
         return;
     }
 
-    auto library = open_library(path);
+    void* library = open_library(path);
     void* genai_entry = find_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
     const bool ov_entry = has_ov_entry(library);
     OPENVINO_ASSERT(genai_entry != nullptr || ov_entry,
@@ -217,7 +292,9 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
                     OV_GENAI_EXTENSION_ENTRY_NAME,
                     "' nor an OpenVINO extension entry point");
 
+    // Everything that can be rejected is checked before the first registration with the OpenVINO Core.
     std::shared_ptr<LoadedExtension> loaded;
+    std::vector<std::filesystem::path> ov_paths;  // libraries to register with the Core, in order
     if (genai_entry != nullptr) {
         loaded = handshake(path, library, genai_entry);
         for (const auto& existing : m_extensions) {
@@ -244,10 +321,40 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
                                 "'");
             }
         }
+        for (const auto& soname : loaded->runtime_extension_sonames) {
+            const auto dependency = loaded_library_path(soname);
+            OPENVINO_ASSERT(!dependency.empty(),
+                            "GenAI extension '",
+                            path.string(),
+                            "' depends on '",
+                            soname,
+                            "' which is not loaded: the DT_NEEDED entry of the extension does not match its manifest "
+                            "or the installation layout");
+            ov_paths.push_back(canonical_path(dependency));
+        }
     }
     if (ov_entry) {
-        utils::singleton_core().add_extension(path);  // OpenVINO runs its own handshake and pins the library
-        m_ov_extension_paths.push_back(path);
+        ov_paths.push_back(path);
+    }
+
+    for (const auto& ov_path : ov_paths) {
+        const auto found = m_ov_stems.find(library_stem(ov_path));
+        OPENVINO_ASSERT(found == m_ov_stems.end() || found->second == ov_path,
+                        "OpenVINO extension '",
+                        ov_path.string(),
+                        "' is a second copy of '",
+                        found == m_ov_stems.end() ? "" : found->second.string(),
+                        "' that is already registered. Load only one copy: the one the GenAI extension links against.");
+    }
+
+    for (const auto& ov_path : ov_paths) {
+        if (m_paths.count(ov_path)) {
+            continue;  // loaded explicitly before: one registration per file
+        }
+        utils::singleton_core().add_extension(ov_path);  // OpenVINO runs its own handshake and pins the library
+        m_ov_extension_paths.push_back(ov_path);
+        m_ov_stems[library_stem(ov_path)] = ov_path;
+        m_paths.insert(ov_path);
     }
 
     if (loaded) {
@@ -257,58 +364,40 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
 }
 
 RouteMatch ExtensionRegistry::resolve(const std::string& requested_task, const std::filesystem::path& models_path) {
+    const std::string config_task = read_pipeline_task(models_path);
+    std::string task = requested_task;
+    if (task.empty()) {
+        OPENVINO_ASSERT(!config_task.empty(),
+                        "GenericPipeline needs a task_type or '",
+                        kPipelineConfigName,
+                        "' in '",
+                        models_path.string(),
+                        "'");
+        task = config_task;
+    } else {
+        OPENVINO_ASSERT(config_task.empty() || config_task == task,
+                        "task_type '",
+                        task,
+                        "' does not match the task '",
+                        config_task,
+                        "' of '",
+                        (models_path / kPipelineConfigName).string(),
+                        "'");
+    }
+
     std::vector<std::shared_ptr<LoadedExtension>> snapshot;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         snapshot = m_extensions;
     }
-
-    std::vector<RouteMatch> matches;
-    bool task_declared = requested_task.empty();
     for (const auto& extension : snapshot) {
-        if (!requested_task.empty()) {
-            if (std::find(extension->tasks.begin(), extension->tasks.end(), requested_task) ==
-                extension->tasks.end()) {
-                continue;
-            }
-            task_declared = true;
+        if (std::find(extension->tasks.begin(), extension->tasks.end(), task) != extension->tasks.end()) {
+            return {extension, task};  // tasks are unique across extensions (checked in add_library)
         }
-        std::string task;
-        try {
-            task = extension->provider->probe(models_path, requested_task);
-        } catch (const std::exception& e) {
-            OPENVINO_THROW("GenAI extension '", extension->path.string(), "': probe failed: ", e.what());
-        }
-        if (task.empty()) {
-            continue;
-        }
-        OPENVINO_ASSERT(std::find(extension->tasks.begin(), extension->tasks.end(), task) != extension->tasks.end(),
-                        "GenAI extension '",
-                        extension->path.string(),
-                        "' returned undeclared task '",
-                        task,
-                        "' from probe()");
-        matches.push_back({extension, task});
     }
-
-    OPENVINO_ASSERT(task_declared,
-                    "no registered extension declares task '",
-                    requested_task,
-                    "'. Call ov::genai::add_extension(...) first.");
-    OPENVINO_ASSERT(!matches.empty(),
-                    "no registered extension handles '",
-                    models_path.string(),
-                    "' (task='",
-                    requested_task,
-                    "'). Call ov::genai::add_extension(...) first.");
-    if (matches.size() > 1) {
-        std::ostringstream ss;
-        for (const auto& match : matches) {
-            ss << " [" << match.extension->path.string() << " -> " << match.task << "]";
-        }
-        OPENVINO_THROW("ambiguous GenericPipeline route for '", models_path.string(), "':", ss.str());
-    }
-    return matches.front();
+    OPENVINO_THROW("no registered extension declares task '",
+                   task,
+                   "'. Call ov::genai::dev::add_extension(...) first.");
 }
 
 std::optional<ov::AnyMap> ExtensionRegistry::export_model(const std::string& model_type,

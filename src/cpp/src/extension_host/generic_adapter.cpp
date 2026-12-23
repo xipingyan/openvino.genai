@@ -15,11 +15,10 @@ ExtensionGenericAdapter::ExtensionGenericAdapter(const RouteMatch& route,
                                                  const std::filesystem::path& models_path,
                                                  const std::string& device,
                                                  const ov::AnyMap& properties)
-    : m_library(route.extension->library),
-      m_extension(route.extension),
+    : m_extension(route.extension),
       m_task(route.task) {
     ov::AnyMap props = properties;
-    props.erase("extensions");  // loading goes through ov::genai::add_extension only
+    props.erase("extensions");  // loading goes through ov::genai::dev::add_extension only
     const auto canonical_props = canonicalize_inputs(props, "properties");
     try {
         m_runner = m_extension->provider->create_runner(m_task, models_path, device, canonical_props);
@@ -43,7 +42,7 @@ ov::AnyMap ExtensionGenericAdapter::generate(const ov::AnyMap& inputs) {
     } catch (...) {
         OPENVINO_THROW("GenAI extension '", m_extension->name, "': generate failed with an unknown exception");
     }
-    return rewrap_outputs(outputs, m_library, "outputs");
+    return rewrap_outputs(outputs, "outputs");
 }
 
 }  // namespace detail

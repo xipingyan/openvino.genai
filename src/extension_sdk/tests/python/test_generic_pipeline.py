@@ -30,44 +30,45 @@ def mock_path(name):
     return os.path.join(MOCK_EXT_DIR, name + ".so")
 
 
-def model_dir(name, marker="echo.marker"):
+def model_dir(name, task="ext_echo"):
     path = os.path.join(tempfile.gettempdir(), f"genai_ext_py_{os.getpid()}", name)
     os.makedirs(path, exist_ok=True)
-    if marker:
-        open(os.path.join(path, marker), "w").close()
+    if task:
+        with open(os.path.join(path, "openvino_genai_pipeline.json"), "w") as f:
+            f.write('{"task": "%s"}' % task)
     return path
 
 
 class GenericPipelineTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        ov_genai.add_extension(mock_path("mock_ok"))
+        ov_genai.dev.add_extension(mock_path("mock_ok"))
 
     def test_add_extension_idempotent(self):
-        ov_genai.add_extension(mock_path("mock_ok"))
-        ov_genai.add_extension(mock_path("mock_ok"))
+        ov_genai.dev.add_extension(mock_path("mock_ok"))
+        ov_genai.dev.add_extension(mock_path("mock_ok"))
 
     def test_add_extension_rejects_bad_library(self):
         with self.assertRaisesRegex(RuntimeError, "not an OpenVINO / GenAI extension"):
-            ov_genai.add_extension(mock_path("mock_no_entry"))
+            ov_genai.dev.add_extension(mock_path("mock_no_entry"))
         with self.assertRaisesRegex(RuntimeError, "SPI version mismatch"):
-            ov_genai.add_extension(mock_path("mock_bad_spi"))
+            ov_genai.dev.add_extension(mock_path("mock_bad_spi"))
 
     def test_task_and_properties(self):
-        pipe = ov_genai.GenericPipeline(model_dir("props"), "GPU", cache_dir="./c", depth=3)
+        pipe = ov_genai.dev.GenericPipeline(model_dir("props"), "GPU", cache_dir="./c", depth=3)
         self.assertEqual(pipe.task_type(), "ext_echo")
         out = pipe.generate()
         self.assertEqual(out["device"], "GPU@props")
         self.assertEqual(out["prop_keys"], ["cache_dir", "depth"])
-        pipe2 = ov_genai.GenericPipeline("ext_echo", model_dir("props2"), "CPU")
+        pipe2 = ov_genai.dev.GenericPipeline("ext_echo", model_dir("props2"), "CPU")
         self.assertEqual(pipe2.task_type(), "ext_echo")
 
     def test_no_provider(self):
-        with self.assertRaisesRegex(RuntimeError, "no registered extension handles"):
-            ov_genai.GenericPipeline(model_dir("none", marker=None), "CPU")
+        with self.assertRaisesRegex(RuntimeError, "needs a task_type or .openvino_genai_pipeline.json."):
+            ov_genai.dev.GenericPipeline(model_dir("none", task=None), "CPU")
 
     def test_scalar_and_container_conversion(self):
-        pipe = ov_genai.GenericPipeline(model_dir("conv"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("conv"), "CPU")
         out = pipe.generate(
             {"i": 7, "f": 1.5, "b": True, "s": "txt", "np_i": np.int32(5), "vi": [1, 2], "vd": [1, 2.5],
              "vs": ["a"], "m": {"inner": 3}, "vm": [{"k": 1}]},
@@ -86,7 +87,7 @@ class GenericPipelineTest(unittest.TestCase):
         self.assertEqual(out["vm"], [{"k": 1}])
 
     def test_numpy_input_is_a_tensor(self):
-        pipe = ov_genai.GenericPipeline(model_dir("np"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("np"), "CPU")
         arr = np.arange(12, dtype=np.uint8).reshape(3, 4)
         out = pipe.generate(x=arr)
         self.assertEqual(out["type_of_x"], "tensor")
@@ -95,7 +96,7 @@ class GenericPipelineTest(unittest.TestCase):
         self.assertEqual(out["type_of_x"], "tensor")
 
     def test_output_numpy_zero_copy_and_outlives_pipeline(self):
-        pipe = ov_genai.GenericPipeline(model_dir("out"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("out"), "CPU")
         out = pipe.generate(make_tensor=16)
         del pipe
         gc.collect()
@@ -105,11 +106,11 @@ class GenericPipelineTest(unittest.TestCase):
         self.assertFalse(arr.flags.owndata)
 
     def test_empty_tensor_dropped(self):
-        pipe = ov_genai.GenericPipeline(model_dir("empty"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("empty"), "CPU")
         self.assertNotIn("empty", pipe.generate(empty_tensor=True))
 
     def test_non_canonical_inputs_rejected(self):
-        pipe = ov_genai.GenericPipeline(model_dir("bad"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("bad"), "CPU")
         with self.assertRaisesRegex(TypeError, "inputs.x: unsupported Python type 'object'"):
             pipe.generate(x=object())
         with self.assertRaisesRegex(TypeError, "inputs.m.deep"):
@@ -118,13 +119,13 @@ class GenericPipelineTest(unittest.TestCase):
             pipe.generate([1, 2])
 
     def test_extension_exception_translated(self):
-        pipe = ov_genai.GenericPipeline(model_dir("throw"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("throw"), "CPU")
         with self.assertRaisesRegex(RuntimeError, "boom 42"):
             pipe.generate(throw="boom 42")
         pipe.generate(k=1)
 
     def test_streaming_callback(self):
-        pipe = ov_genai.GenericPipeline(model_dir("stream"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("stream"), "CPU")
         chunks, ended = [], []
 
         def cb(chunk):
@@ -139,7 +140,7 @@ class GenericPipelineTest(unittest.TestCase):
         self.assertEqual(out["chunks_sent"], 3)
 
     def test_streaming_stop_and_cancel(self):
-        pipe = ov_genai.GenericPipeline(model_dir("stop"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("stop"), "CPU")
         for status in (ov_genai.StreamingStatus.STOP, ov_genai.StreamingStatus.CANCEL, True):
             seen = []
 
@@ -155,7 +156,7 @@ class GenericPipelineTest(unittest.TestCase):
             self.assertEqual(out["chunks_sent"], 2)
 
     def test_exception_in_callback_propagates(self):
-        pipe = ov_genai.GenericPipeline(model_dir("cbexc"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("cbexc"), "CPU")
 
         def cb(chunk):
             raise ValueError("callback failed")
@@ -165,7 +166,7 @@ class GenericPipelineTest(unittest.TestCase):
         pipe.generate(k=1)
 
     def test_generate_releases_gil(self):
-        pipe = ov_genai.GenericPipeline(model_dir("gil"), "CPU")
+        pipe = ov_genai.dev.GenericPipeline(model_dir("gil"), "CPU")
         results = []
 
         def worker():

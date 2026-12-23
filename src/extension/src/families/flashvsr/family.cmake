@@ -30,15 +30,17 @@ list(APPEND GENAI_EXT_FAMILY_SOURCES
 # The converter (genai-cli export) is built only with GENAI_EXT_WITH_CONVERTER: without it the extension does not declare
 # the ModelExporter capability (G16).
 if(GENAI_EXT_WITH_CONVERTER)
-    # The pipeline*.yaml templates written into a converted model are embedded into the library (explicit list, G12).
-    set(_flashvsr_templates pipeline.yaml pipeline_1080p.yaml pipeline_long_video_dynamic.yaml
-                            pipeline_long_video_scale_1.5.yaml)
+    # The openvino_genai_pipeline*.json templates written into a converted model are embedded into the library (explicit
+    # list, G12).
+    set(_flashvsr_templates openvino_genai_pipeline.json openvino_genai_pipeline.1080p.json
+                            openvino_genai_pipeline.long_video_dynamic.json
+                            openvino_genai_pipeline.long_video_scale_1.5.json)
     set(_flashvsr_templates_rows "")
     foreach(_template IN LISTS _flashvsr_templates)
         set(_template_path "${GENAI_EXT_ROOT}/src/families/flashvsr/pipeline_templates/${_template}")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_template_path}")
         file(READ "${_template_path}" _template_content)
-        string(APPEND _flashvsr_templates_rows "        {\"${_template}\", R\"FLASHVSR_YAML(${_template_content})FLASHVSR_YAML\"},\n")
+        string(APPEND _flashvsr_templates_rows "        {\"${_template}\", R\"FLASHVSR_JSON(${_template_content})FLASHVSR_JSON\"},\n")
     endforeach()
     set(_flashvsr_templates_cpp "${CMAKE_CURRENT_BINARY_DIR}/flashvsr_pipeline_templates.cpp")
     file(CONFIGURE OUTPUT "${_flashvsr_templates_cpp}" @ONLY NEWLINE_STYLE UNIX CONTENT

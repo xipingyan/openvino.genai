@@ -15,7 +15,7 @@
 #endif
 
 #include "openvino/core/except.hpp"
-#include "openvino/genai/generic_pipeline.hpp"
+#include "openvino/genai/dev/generic_streamer.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov {
@@ -25,8 +25,7 @@ namespace detail {
 namespace {
 
 struct Context {
-    bool outputs;                        // false: inputs (callbacks allowed), true: outputs (re-wrap)
-    std::shared_ptr<void> library;       // outputs only
+    bool outputs;  // false: inputs (callbacks allowed), true: outputs (re-wrap)
 };
 
 std::string type_name(const ov::Any& value) {
@@ -113,15 +112,10 @@ ov::Any canonicalize_any(const ov::Any& value, const std::string& path, const Co
 
     // tensors
     if (value.is<ov::Tensor>()) {
-        const auto& tensor = value.as<ov::Tensor>();
-        return ctx.outputs && ctx.library ? ov::Any(ov::Tensor(tensor, ctx.library)) : ov::Any(tensor);
+        return ov::Any(value.as<ov::Tensor>());
     }
     if (value.is<std::vector<ov::Tensor>>()) {
-        std::vector<ov::Tensor> tensors;
-        for (const auto& tensor : value.as<std::vector<ov::Tensor>>()) {
-            tensors.push_back(ctx.outputs && ctx.library && tensor ? ov::Tensor(tensor, ctx.library) : tensor);
-        }
-        return ov::Any(std::move(tensors));
+        return ov::Any(value.as<std::vector<ov::Tensor>>());
     }
 
     // nested maps
@@ -138,9 +132,9 @@ ov::Any canonicalize_any(const ov::Any& value, const std::string& path, const Co
     }
 
     // callbacks (inputs only)
-    if (value.is<GenericStreamerCallback>()) {
+    if (value.is<dev::GenericStreamerCallback>()) {
         OPENVINO_ASSERT(!ctx.outputs, path, ": callbacks are not allowed in outputs");
-        return ov::Any(value.as<GenericStreamerCallback>());
+        return ov::Any(value.as<dev::GenericStreamerCallback>());
     }
 
     OPENVINO_THROW(path, ": unsupported type '", type_name(value), "' (not in the canonical value set)");
@@ -149,11 +143,11 @@ ov::Any canonicalize_any(const ov::Any& value, const std::string& path, const Co
 }  // namespace
 
 ov::AnyMap canonicalize_inputs(const ov::AnyMap& value, const std::string& path) {
-    return canonicalize_map(value, path, Context{false, nullptr});
+    return canonicalize_map(value, path, Context{false});
 }
 
-ov::AnyMap rewrap_outputs(const ov::AnyMap& value, const std::shared_ptr<void>& library, const std::string& path) {
-    return canonicalize_map(value, path, Context{true, library});
+ov::AnyMap rewrap_outputs(const ov::AnyMap& value, const std::string& path) {
+    return canonicalize_map(value, path, Context{true});
 }
 
 }  // namespace detail

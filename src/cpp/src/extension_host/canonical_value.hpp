@@ -21,10 +21,11 @@ namespace detail {
 ov::AnyMap canonicalize_inputs(const ov::AnyMap& value, const std::string& path);
 
 /**
- * Validates and re-creates the extension output inside the host DSO: every ov::Any wrapper is rebuilt, tensors are
- * bound to `library` so the extension code outlives them, empty tensors are dropped from maps. Callbacks are rejected.
+ * Validates and re-creates the extension output inside the host DSO: every ov::Any wrapper is rebuilt and empty
+ * tensors are dropped from maps. Extension libraries are never unloaded, so tensors need no keep-alive. Callbacks are
+ * rejected.
  */
-ov::AnyMap rewrap_outputs(const ov::AnyMap& value, const std::shared_ptr<void>& library, const std::string& path);
+ov::AnyMap rewrap_outputs(const ov::AnyMap& value, const std::string& path);
 
 }  // namespace detail
 }  // namespace genai

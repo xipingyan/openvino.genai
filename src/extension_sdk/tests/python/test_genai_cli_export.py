@@ -10,7 +10,6 @@ libopenvino_genai_extension.so (tests the FlashVSR policy of the options with dr
 Environment:
   GENAI_EXT_LIBRARY     path to libopenvino_genai_extension.so
   MOCK_EXPORTER         path to the mock_exporter library (tests/fixtures/mock_extension, model type `mock_model`)
-  OV_RUNTIME_EXTENSION  path to libopenvino_runtime_extension.so
   OV_GENAI_PY_DIR       directory containing py_openvino_genai
   GENAI_PY_SRC          src/python of the genai source tree (the openvino_genai/_cli sources)
 """
@@ -27,7 +26,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.environ["OV_GENAI_PY_DIR"])
-import py_openvino_genai as host  # noqa: E402
+import py_openvino_genai  # noqa: E402
+
+host = py_openvino_genai.dev
 
 # The CLI sources without the compiled openvino_genai package: only the _cli subpackage is used.
 _package = types.ModuleType("openvino_genai")
@@ -38,13 +39,11 @@ from openvino_genai._cli import extension_export, main as cli_main  # noqa: E402
 
 GENAI_EXT_LIBRARY = os.environ["GENAI_EXT_LIBRARY"]
 MOCK_EXPORTER = os.environ["MOCK_EXPORTER"]
-OV_RUNTIME_EXTENSION = os.environ["OV_RUNTIME_EXTENSION"]
 
 
 class ExportTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        host.add_extension(OV_RUNTIME_EXTENSION)
         host.add_extension(GENAI_EXT_LIBRARY)
         host.add_extension(MOCK_EXPORTER)
 
@@ -66,7 +65,7 @@ class ExportTestBase(unittest.TestCase):
     def args(self, *argv):
         parser = cli_main._build_parser()
         args = parser.parse_args(
-            ["export", "-m", str(self.checkpoint), "--extension", OV_RUNTIME_EXTENSION, "--extension",
+            ["export", "-m", str(self.checkpoint), "--extension",
              GENAI_EXT_LIBRARY, "--extension", MOCK_EXPORTER, *argv, str(self.output)]
         )
         return parser, args
@@ -153,7 +152,7 @@ class MockExtensionExportTest(ExportTestBase):
 
     def test_main_converts_before_the_export_requirements_are_checked(self):
         self.checkpoint_with("mock_model")
-        argv = ["export", "-m", str(self.checkpoint), "--extension", OV_RUNTIME_EXTENSION, "--extension",
+        argv = ["export", "-m", str(self.checkpoint), "--extension",
                 GENAI_EXT_LIBRARY, "--extension", MOCK_EXPORTER, str(self.output)]
         # torch / transformers / nncf are not installed here: reaching the requirements check would exit with code 2.
         with mock.patch.object(cli_main, "_missing_export_requirements", side_effect=AssertionError("checked")):

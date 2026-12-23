@@ -278,8 +278,9 @@ def add_export_openvino_args(parser: ArgumentParser) -> None:
         default=None,
         metavar="LIBRARY",
         help=(
-            "Library of an OpenVINO / OpenVINO GenAI extension to load before exporting (repeatable, e.g. the runtime "
-            "extension and the GenAI extension). Models whose model type a loaded GenAI extension converts are "
+            "Library of an OpenVINO / OpenVINO GenAI extension to load before exporting (repeatable; usually only the "
+            "GenAI extension is needed, it registers the OpenVINO runtime extension it links against). Models whose model "
+            "type a loaded GenAI extension converts are "
             "converted by the extension, with the options it supports; all other models are converted by genai-cli."
         ),
     )

@@ -8,7 +8,6 @@
 #include <string>
 
 #include "extension_host/extension_registry.hpp"
-#include "openvino/genai/extension/extension_spi.hpp"
 
 namespace ov {
 namespace genai {
@@ -29,10 +28,9 @@ public:
     }
 
 private:
-    // Declaration order matters: the runner is destroyed first, the library handle last.
-    std::shared_ptr<void> m_library;
+    // Declaration order matters: the runner is destroyed before the extension module.
     std::shared_ptr<LoadedExtension> m_extension;
-    std::unique_ptr<spi::IGenericRunner> m_runner;
+    std::unique_ptr<extension_sdk::IGenericRunner> m_runner;
     std::string m_task;
 };
 
