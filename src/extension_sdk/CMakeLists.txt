@@ -16,3 +16,20 @@ target_link_libraries(openvino_genai_extension_sdk INTERFACE openvino::runtime)
 target_compile_features(openvino_genai_extension_sdk INTERFACE cxx_std_17)
 
 install(DIRECTORY include/ DESTINATION runtime/include COMPONENT genai_extension_sdk EXCLUDE_FROM_ALL)
+
+# find_package(OpenVINOGenAIExtensionSDK) for building an extension against the installed packages: the SDK headers
+# (this component) plus openvino/genai/dev/* and version.hpp of core_genai_dev.
+file(WRITE "${CMAKE_BINARY_DIR}/OpenVINOGenAIExtensionSDKConfig.cmake" [=[
+include(CMakeFindDependencyMacro)
+find_dependency(OpenVINO)
+if(NOT TARGET openvino::genai_extension_sdk)
+    get_filename_component(_ov_genai_sdk_prefix "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+    add_library(openvino::genai_extension_sdk INTERFACE IMPORTED)
+    set_target_properties(openvino::genai_extension_sdk PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${_ov_genai_sdk_prefix}/runtime/include"
+        INTERFACE_LINK_LIBRARIES openvino::runtime
+        INTERFACE_COMPILE_FEATURES cxx_std_17)
+endif()
+]=])
+install(FILES "${CMAKE_BINARY_DIR}/OpenVINOGenAIExtensionSDKConfig.cmake"
+        DESTINATION runtime/cmake COMPONENT genai_extension_sdk EXCLUDE_FROM_ALL)

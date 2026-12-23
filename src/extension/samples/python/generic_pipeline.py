@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
-"""Runs a FlashVSR model directory through ov_genai.GenericPipeline. The input video is decoded and the output video is
+"""Runs a FlashVSR model directory through ov_genai.dev.GenericPipeline. The input video is decoded and the output video is
 written with OpenCV (MJPG in an AVI container, as in samples/python/video_generation/video_utils.py).
 
 Requires opencv-python and numpy: pip install -r <genai>/samples/deployment-requirements.txt
 
-  generic_pipeline.py --models-path DIR --input in.mp4 --output out.avi --ov-extension libopenvino_runtime_extension.so \
-      --genai-extension libopenvino_genai_extension.so [--device GPU] [--seed 0] [--max-frames 121] [--no-stream]
+  generic_pipeline.py --models-path DIR --input in.mp4 --output out.avi --genai-extension libopenvino_genai_extension.so [--device GPU] [--seed 0] [--max-frames 121] [--no-stream]
 """
 
 import argparse
@@ -83,15 +82,16 @@ class Encoder:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--models-path", required=True, help="directory with the IR models and pipeline*.yaml")
+    ap.add_argument("--models-path", required=True, help="directory with the IR models and openvino_genai_pipeline*.json")
     ap.add_argument("--input", required=True)
     ap.add_argument("--output", required=True)
-    ap.add_argument("--ov-extension", required=True)
+    ap.add_argument("--ov-extension", help="optional: the GenAI extension registers its OpenVINO runtime extension "
+                    "itself; a second copy of that library is rejected")
     ap.add_argument("--genai-extension", required=True)
     ap.add_argument("--device", default="GPU")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-frames", type=int, default=0)
-    ap.add_argument("--config", help="pipeline yaml inside models-path (default pipeline.yaml)")
+    ap.add_argument("--config", help="pipeline config inside models-path (default openvino_genai_pipeline.json)")
     ap.add_argument("--raw-output", help="also write the raw rgb24 frames to this file")
     ap.add_argument("--no-stream", action="store_true", help="return the whole video instead of streaming it")
     ap.add_argument("--iterations", type=int, default=1,
@@ -101,13 +101,14 @@ def main():
     args = ap.parse_args()
 
     ov_genai = import_genai()
-    ov_genai.add_extension(args.ov_extension)
-    ov_genai.add_extension(args.genai_extension)
+    if args.ov_extension:
+        ov_genai.dev.add_extension(args.ov_extension)
+    ov_genai.dev.add_extension(args.genai_extension)
 
     frames, fps = decode(args.input, args.max_frames)
     props = {"pipeline_config": args.config} if args.config else {}
     t0 = time.time()
-    pipe = ov_genai.GenericPipeline(args.models_path, args.device, **props)
+    pipe = ov_genai.dev.GenericPipeline(args.models_path, args.device, **props)
     t1 = time.time()
     print(f"task={pipe.task_type()} input={frames.shape} load={t1 - t0:.1f}s")
 

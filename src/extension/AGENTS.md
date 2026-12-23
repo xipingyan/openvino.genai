@@ -3,11 +3,12 @@
 The host layer lives in `src/cpp/src/extension_host/`; this directory
 is the extension library `libopenvino_genai_extension.so`, its engine, families and tests.
 
-## Rules (checked by `tools/check_purity.py`)
+## Rules (checked by `../extension_sdk/tools/check_purity.py`)
 
 - G1: do not edit existing genai sources beyond the whitelist in `check_purity.py` (`--genai-tree`).
-- G4: the extension never links `libopenvino_genai`; it may include only the SPI header, `generic_pipeline.hpp`
-  and `streamer_base.hpp` (header-only use). Link must pass `--no-undefined`. `NEEDED`: OpenVINO, TBB, system libs.
+- G4: the extension never links `libopenvino_genai`; it may include only `openvino/genai/extension_sdk/*`,
+  `dev/generic_streamer.hpp`, `streamer_base.hpp` and `version.hpp` (header-only use). It may link
+  `libopenvino_runtime_extension` and declare it in the manifest (the host registers it). Link must pass `--no-undefined`. `NEEDED`: OpenVINO, the Runtime extension, TBB, system libs.
 - G5: the only exported symbol is `ov_genai_query_extension`.
 - G6: OV extension ops are created only through IR or the developer API classes (`openvino/extension/dev/ops/ve1`).
 - G8: a new family only adds `src/families/<name>/`, a row in `families.yaml`, docs and tests. Engine, entry and other
@@ -15,7 +16,7 @@ is the extension library `libopenvino_genai_extension.so`, its engine, families 
 - G10: no global mutable state; never call `set_property` on the host `ov::Core` (it is process wide). Cache dirs and
   similar settings are per `compile_model` properties.
 - G12: CMake sources are listed explicitly (no `file(GLOB)`).
-- G14: `pipeline.yaml` must not name libraries; libraries are loaded only by `ov::genai::add_extension()`.
+- G14: `openvino_genai_pipeline*.json` must not name libraries; libraries are loaded only by `ov::genai::dev::add_extension()`.
 - G15: dependencies point upwards only: `engine` <- `modules/common` <- `capabilities` <- `families`. A lower layer never
   includes a higher one; a capability never names a model.
 
@@ -28,7 +29,7 @@ is the extension library `libopenvino_genai_extension.so`, its engine, families 
 - `src/families/<name>`: model families, owned by the model team. `families.yaml` -> `cmake/families.cmake` generates
   `register_families.cpp`. A family holds `strategies/<capability>/` (its implementations of capabilities), `modules/` (module
   types only this family uses), `runtime/`, `pipeline_templates/`.
-- `tests/`: host tests with `fixtures/mock_extension`, capability tests, black-box tests of the real library (`families/*`).
+- `tests/`: capability tests, black-box tests of the real library (`families/*`). Host tests and `fixtures/mock_extension` live in `../extension_sdk/tests`.
 
 ## Capabilities and strategies
 
@@ -58,8 +59,8 @@ none yet.
    `ov::genai::pipeline::ext::register_<name>(ov::pipeline::ModuleRegistrar&)`.
 3. Implement the capabilities you can as strategies (see `families/flashvsr/strategies`); the rest are private modules
    derived from `ov::pipeline::IBaseModule` (see `families/demo_scale_add`).
-4. A model directory contains one or more `pipeline*.yaml` (default `pipeline.yaml`, others selected with the `pipeline_config`
-   property), each with a top level `task:` and `global_context.model_type`; `${device}` is replaced by the constructor's
+4. A model directory contains one or more `openvino_genai_pipeline*.json` (default `openvino_genai_pipeline.json`, others selected with the `pipeline_config`
+   property), each with a top level `"task"` (JSON has no comments: use a `"_comment"` key or docs/) and `global_context.model_type`; `${device}` is replaced by the constructor's
    device. The family's source templates live in `families/<name>/pipeline_templates/`; the converter copies them into the
    model directory. There is no consistency check against any other repository.
 5. A family with a converter (`converter:` other than `none` in `families.yaml`, plus `model_types`) defines

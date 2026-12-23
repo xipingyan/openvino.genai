@@ -96,5 +96,12 @@ if(LINUX)
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/version_script.map" "LINKER:--exclude-libs,ALL" "LINKER:--no-undefined")
 endif()
 
+# Own install components (not part of core_genai / the wheel): the library and its samples.
+install(TARGETS openvino_genai_extension
+        LIBRARY DESTINATION ${LIBRARY_DESTINATION} COMPONENT genai_extension EXCLUDE_FROM_ALL
+        RUNTIME DESTINATION ${RUNTIME_DESTINATION} COMPONENT genai_extension EXCLUDE_FROM_ALL)
+install(DIRECTORY samples/ DESTINATION samples/extension COMPONENT genai_extension_samples EXCLUDE_FROM_ALL
+        PATTERN "__pycache__" EXCLUDE)
+
 enable_testing()
 add_subdirectory(tests)
