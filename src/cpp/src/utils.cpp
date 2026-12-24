@@ -28,6 +28,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/genai/lora_adapter.hpp"
+#include "openvino/genai/dev/extensions.hpp"
 #include "gguf_utils/gguf_utils.hpp"
 #ifdef ENABLE_GGUF
 #    include "gguf_utils/gguf_frontend_extensions.hpp"
@@ -1177,9 +1178,10 @@ ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_front
     (void)gguf_frontend_registers_extensions_separately;
 #endif
 
+    // Same entry as ov::genai::dev::add_extension: a library is loaded and de-duplicated once per process.
     for (const auto& extension : extensions) {
         if (std::holds_alternative<std::filesystem::path>(extension)) {
-            singleton_core().add_extension(std::get<std::filesystem::path>(extension));
+            ov::genai::dev::add_extension(std::get<std::filesystem::path>(extension));
         } else {
             const auto& object = std::get<std::shared_ptr<ov::Extension>>(extension);
 #ifdef ENABLE_GGUF
@@ -1187,7 +1189,7 @@ ExtensionList extract_extensions_to_core(ov::AnyMap& properties, bool gguf_front
                 continue;
             }
 #endif
-            singleton_core().add_extension(object);
+            ov::genai::dev::add_extension(object);
         }
     }
     return extensions;
