@@ -93,13 +93,13 @@ public:
     /// (batch, RGB channel, frame, height, width), F >= 1. Chunks arrive in playback order.
     /// The tensor is only guaranteed valid for the duration of the call; copy it to retain it.
     /// Return STOP to ask the producer to stop emitting further chunks; RUNNING to continue.
-    /// A thrown exception is reported to the generate() caller after attempting end().
+    /// FlashVSR reports a thrown exception to the generate() caller after attempting end().
     virtual ov::genai::StreamingStatus write(const ov::Tensor& frames) = 0;
 
     /// Called once after normal completion (or STOP) to signal end-of-stream. Not guaranteed on
     /// pipeline/decode failure, even after partial delivery: the error propagates to the caller,
     /// and the application owns sink cleanup. This is not an error-recovery hook.
-    /// An end() failure is propagated unless a write() failure already takes precedence.
+    /// FlashVSR propagates an end() failure unless a write() failure already takes precedence.
     virtual void end() = 0;
 
     virtual ~VideoStreamerBase() = default;

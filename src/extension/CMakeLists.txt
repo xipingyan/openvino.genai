@@ -22,8 +22,10 @@ set(GENAI_EXT_ENGINE_SOURCES
     src/engine/utils/compile_cache_resolver.cpp
     src/engine/utils/env_utils.cpp
     src/engine/utils/model_path_resolver.cpp
+    src/engine/utils/numpy_utils.cpp
     src/engine/utils/port_type_check.cpp
     src/engine/utils/profiler.cpp
+    src/engine/utils/safetensors_reader.cpp
     src/engine/utils/tensor_dump.cpp
     src/engine/utils/tensor_utils.cpp
     src/engine/utils/type_conversion.cpp
@@ -48,6 +50,7 @@ set_target_properties(openvino_genai_extension_engine PROPERTIES
 
 include(cmake/converter.cmake)
 include(cmake/families.cmake)
+include(cmake/flashvsr_runtime.cmake)
 
 # The extension always links the OpenVINO runtime extension: its ve1 ops and the runtime extension showing up in
 # DT_NEEDED are what makes the host register the same library instance with its ov::Core, independently of whether the
@@ -60,7 +63,10 @@ set(GENAI_EXT_CAPABILITY_SOURCES
     src/capabilities/capability_module.cpp
     src/capabilities/capability_registry.cpp
     src/capabilities/module_registrar.cpp
-    src/capabilities/register_capabilities.cpp)
+    src/capabilities/register_capabilities.cpp
+    src/capabilities/generation/denoiser_loop/denoiser_loop.cpp
+    src/capabilities/generation/vae_decoder/vae_decoder.cpp
+    src/capabilities/preprocess/video_preprocess/video_preprocess.cpp)
 
 add_library(openvino_genai_extension_capabilities STATIC ${GENAI_EXT_CAPABILITY_SOURCES})
 target_link_libraries(openvino_genai_extension_capabilities PUBLIC openvino_genai_extension_engine)
@@ -82,6 +88,7 @@ add_library(openvino_genai_extension SHARED
     src/entry/pipeline_runner.cpp
     ${GENAI_EXT_ENTRY_LEGACY_YAML_SOURCES}
     ${GENAI_EXT_FAMILY_SOURCES})
+target_include_directories(openvino_genai_extension PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
 # ve1 op classes (developer API): always linked and declared in the manifest so the host registers the same library
 # instance with its ov::Core, whether or not the converter is built. BUILD_RPATH covers the build tree, INSTALL_RPATH
 # the installed layout. On ELF linkers the default --as-needed drops a library that no object refers to: with
@@ -122,10 +129,12 @@ if(LINUX)
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/version_script.map" "LINKER:--exclude-libs,ALL" "LINKER:--no-undefined")
 endif()
 
-# Own install component (not part of core_genai / the wheel): the library.
+# Own install components (not part of core_genai / the wheel): the library and its samples.
 install(TARGETS openvino_genai_extension
         LIBRARY DESTINATION ${LIBRARY_DESTINATION} COMPONENT genai_extension EXCLUDE_FROM_ALL
         RUNTIME DESTINATION ${RUNTIME_DESTINATION} COMPONENT genai_extension EXCLUDE_FROM_ALL)
+install(DIRECTORY samples/ DESTINATION samples/extension COMPONENT genai_extension_samples EXCLUDE_FROM_ALL
+        PATTERN "__pycache__" EXCLUDE)
 
 # Only when tests are enabled: ENABLE_GENAI_EXTENSION=ON with ENABLE_TESTS=OFF must configure (and install) cleanly.
 if(ENABLE_TESTS)
