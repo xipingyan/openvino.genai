@@ -1132,6 +1132,93 @@ jobs:
         working-directory: ${{ env.SRC_DIR }}/src/js
         run: npm test
 
+  # Windows compile-only gate of the GenAI extension SDK and its host tests (GA-17): the host tests are registered
+  # whenever ENABLE_TESTS=ON, so this also covers the ENABLE_GENAI_EXTENSION=OFF default configuration.
+  # continue-on-error until the job has been verified on a real Windows runner: it is a compile gate for a
+  # platform-specific code path, so a red result must be investigated, not silently trusted.
+  genai_extension_compile:
+    name: Extension SDK compile (${{ matrix.build-type }})
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        build-type: [Release]
+    needs: [ openvino_download ]
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    runs-on: aks-win-8-cores-16gb-build
+    env:
+      CMAKE_GENERATOR: 'Ninja'
+      OV_INSTALL_DIR: ${{ github.workspace }}\install\ov
+      SRC_DIR: ${{ github.workspace }}\src\genai
+      BUILD_DIR: ${{ github.workspace }}\build\extension
+
+    steps:
+      - name: Clone genai
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          path: ${{ env.SRC_DIR }}
+
+      - name: Download OpenVINO package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.openvino_download.outputs.ov_artifact_name }}
+          path: ${{ env.OV_INSTALL_DIR }}
+          merge-multiple: true
+
+      - name: Download and install ninja
+        run: |
+          Invoke-WebRequest https://github.com/ninja-build/ninja/releases/download/v1.11.1/ninja-win.zip -OutFile ninja-win.zip -MaximumRetryCount 10
+          Expand-Archive -Force ninja-win.zip
+          Add-Content -Path $env:GITHUB_PATH -Value "${{ github.workspace }}/ninja-win"
+
+      - name: Configure Developer Command Prompt for Microsoft Visual C++
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          toolset: 14.42 # v2022
+
+      # Compile only: the host tests and mock extensions of src/extension_sdk/tests, built against the OpenVINO package
+      # (no GENAI_EXT_OV_SOURCE_DIR). The extension library itself is configured but not built here.
+      - name: CMake Configure
+        run: |
+          & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
+          cmake -G "${{ env.CMAKE_GENERATOR }}" `
+            -DOpenVINODeveloperPackage_DIR="${{ env.OV_INSTALL_DIR }}/developer_package/cmake" `
+            -DCMAKE_BUILD_TYPE=${{ matrix.build-type }} `
+            -DENABLE_PYTHON=OFF `
+            -DENABLE_TESTS=ON `
+            -DENABLE_GENAI_EXTENSION=ON `
+            -DGENAI_EXT_WITH_DEMO_FAMILY=ON `
+            -S ${{ env.SRC_DIR }} `
+            -B ${{ env.BUILD_DIR }}
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: CMake Build host tests and mock extensions
+        shell: pwsh
+        run: |
+          & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
+          $targets = @(
+            'ov_genai_host_ext_tests',
+            'ov_genai_host_ext_conflict_tests',
+            'mock_ok', 'mock_ok2', 'mock_bad_spi', 'mock_bad_abi', 'mock_dup_task', 'mock_no_entry',
+            'mock_dual', 'mock_ov_fail', 'mock_ov_only', 'mock_exporter', 'mock_exporter_dup', 'mock_rt_ext',
+            'mock_dep_ok', 'mock_dep_missing', 'mock_exporter_only',
+            'mock_no_capability', 'mock_ov_query_only')
+          # mock_undefined_symbol is Unix only (Windows cannot keep an import unresolved: the mock would not link).
+          cmake --build ${{ env.BUILD_DIR }} --config ${{ matrix.build-type }} --parallel $ENV:NUMBER_OF_PROCESSORS --target $($targets -join ' ') --verbose
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Register OV_EXT tests (list only)
+        shell: pwsh
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
+          ctest -L OV_EXT -N -C ${{ matrix.build-type }}
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
   # Installs WWB alone, the way a user does, so that its requirements resolve without the pins from tests/python_tests/requirements.txt (CVS-199281).
   genai_wwb_standalone_install:
     name: WWB standalone install
