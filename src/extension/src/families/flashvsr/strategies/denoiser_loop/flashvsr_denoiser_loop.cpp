@@ -17,6 +17,7 @@
 #include "families/flashvsr/runtime/modeling_flashvsr_dit.hpp"
 #include "families/flashvsr/runtime/modeling_flashvsr_legal_shape.hpp"
 #include "families/flashvsr/runtime/modeling_flashvsr_lq_proj_in.hpp"
+#include "families/flashvsr/runtime/modeling_flashvsr_rope.hpp"
 #include "families/flashvsr/runtime/video_geometry.hpp"
 
 #include "openvino/core/attribute_visitor.hpp"
@@ -68,6 +69,14 @@ void set_real_rope_inputs(ov::InferRequest& request,
     for (const auto& [param_name, tensor] : rope_inputs) {
         request.set_tensor(param_name, tensor);
     }
+}
+
+// `m_rope_inputs[0]` is `rope_f_cos` (see `kRopeInputs`): its row count is the temporal table capacity, and a
+// bundle exported before the table grew to `kFlashvsrRopeTableRows` rows simply supports shorter videos.
+void check_rope_capacity(int64_t process_total_num,
+                         const std::vector<std::pair<std::string, ov::Tensor>>& rope_inputs) {
+    OPENVINO_ASSERT(!rope_inputs.empty(), "FlashvsrDenoiser: the rope table is not loaded");
+    models::check_rope_capacity(process_total_num, static_cast<int64_t>(rope_inputs[0].second.get_shape().at(0)));
 }
 
 // Collects the `num_slots` attribute of a `DraftBlockMask` node. The op class is not linked into this library (G6:
@@ -488,6 +497,7 @@ ov::Tensor FlashvsrDenoiser::run(const ov::Tensor& lq_video,
                     ")");
     ensure_time_gather(geometry);
     ensure_video_resolution(geometry.out_h, geometry.out_w);
+    check_rope_capacity(process_total_num(lq_video), m_rope_inputs);
     auto noise = make_noise(lq_video, geometry, seed);
 
     // A fresh `InferRequest` per `run()`
@@ -542,6 +552,7 @@ ov::Tensor FlashvsrDenoiser::run_chunk(const ov::Tensor& lq_video,
     ensure_time_gather(geometry);
 
     if (cur_process_idx == 0) {
+        check_rope_capacity(process_total_num(lq_video), m_rope_inputs);
         // A new clip may come with a new output resolution: re-point `lq_proj_in` BEFORE its fresh
         // request is created below. Later chunks continue the stream state of this compiled model, so
         // they can never change it (checked after this block).

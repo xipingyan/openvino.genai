@@ -8,6 +8,7 @@
 
 #include "families/flashvsr/runtime/flashvsr_streaming_runtime.hpp"
 #include "families/flashvsr/runtime/modeling_flashvsr_dit.hpp"
+#include "families/flashvsr/runtime/modeling_flashvsr_legal_shape.hpp"
 #include "families/flashvsr/runtime/modeling_flashvsr_rope.hpp"
 #include "families/flashvsr/runtime/video_geometry.hpp"
 
@@ -87,6 +88,18 @@ TEST(FlashvsrRuntimeScheduleTest, StreamingEntryPointsRejectIncompleteRequests) 
     ov::Tensor noise(ov::element::f32, ov::Shape{1, 16, 8, 16, 16});
     EXPECT_THROW(run_flashvsr_streaming_chunks(reqs, lq, noise, 2.0, 11, 3), ov::Exception);
     EXPECT_THROW(run_flashvsr_streaming_one_chunk(reqs, lq, noise, 0, 2.0, 11, 3), ov::Exception);
+}
+
+TEST(FlashvsrRuntimeScheduleTest, RopeTableCoversLongVideos) {
+    EXPECT_EQ(kFlashvsrRopeTableRows, 1024);
+    EXPECT_NO_THROW(check_rope_capacity(flashvsr_process_total_num(1033), kFlashvsrRopeTableRows));
+    EXPECT_NO_THROW(check_rope_capacity(flashvsr_process_total_num(4104), kFlashvsrRopeTableRows));
+    EXPECT_THROW(check_rope_capacity(flashvsr_process_total_num(4105), kFlashvsrRopeTableRows), ov::Exception);
+    // Old 256-row bundles: 1032 frames is the last supported length.
+    EXPECT_NO_THROW(check_rope_capacity(flashvsr_process_total_num(1032), 256));
+    EXPECT_THROW(check_rope_capacity(flashvsr_process_total_num(1033), 256), ov::Exception);
+    const int64_t last = flashvsr_process_total_num(4104) - 1;
+    EXPECT_EQ(rope_temporal_offset(last) + flashvsr_chunk_latent_frames(last), kFlashvsrRopeTableRows);
 }
 
 TEST(FlashvsrVideoGeometryTest, ParsesAndDescribesThePortPayload) {

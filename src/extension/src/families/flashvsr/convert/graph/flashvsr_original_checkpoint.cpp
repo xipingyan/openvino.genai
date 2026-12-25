@@ -4,6 +4,7 @@
 
 #include "families/flashvsr/convert/graph/flashvsr_original_checkpoint.hpp"
 
+#include "families/flashvsr/runtime/modeling_flashvsr_rope.hpp"
 #include "safetensors_utils/safetensors_loader.hpp"
 #include "safetensors_utils/safetensors_weight_source.hpp"
 #include "safetensors_utils/torch_pickle_loader.hpp"
@@ -377,7 +378,7 @@ void add_rope_axis(
 
 std::map<std::string, ov::Tensor> build_rope_tables() {
     // `precompute_freqs_cis_3d(head_dim)`: f gets `dim - 2*(dim//3)`, h/w get `dim//3` each.
-    constexpr int64_t kMaxPositions = 256;  // covers 768x768 (h=w=48 tokens) with large headroom
+    constexpr int64_t kMaxPositions = models::kFlashvsrRopeTableRows;  // temporal rows: F <= 4104 frames
     const int64_t head_dim = kDitDim / kDitNumHeads;
     const int64_t third = head_dim / 3;
     std::map<std::string, ov::Tensor> out;
