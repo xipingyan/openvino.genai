@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <limits>
 
 #ifdef __ANDROID__
 #ifdef SAFETENSORS_CPP_ANDROID_LOAD_FROM_ASSETS
@@ -269,6 +270,10 @@ size_t get_shape_size(const tensor_t &t);
 // Returns dtype size in bytes.
 size_t get_dtype_bytes(const safetensors::dtype dtype);
 std::string get_dtype_str(const safetensors::dtype dtype);
+
+// Number of elements of `t`. Returns false for an invalid rank (the parser allows up to `kMaxDim`
+// dimensions, as does the safetensors spec) or on a `size_t` overflow while multiplying the dims.
+bool checked_shape_size(const tensor_t &t, size_t &out);
 
 // Validate data_offsets of all tensors in safetensors_t.
 bool validate_data_offsets(const safetensors_t &st, std::string &err);
@@ -3642,6 +3647,18 @@ bool parse_dtype(const ::minijson::value &v, safetensors::dtype &dtype,
   return true;
 }
 
+// minijson numbers are doubles: accept only values that are exactly representable non-negative
+// integers (the bounds come first, so the double -> uint64_t conversion is well defined).
+inline bool to_size(double d, size_t &out) {
+  constexpr double kMaxExact = 9007199254740992.0;  // 2^53
+  if (!(d >= 0.0 && d <= kMaxExact) ||
+      d != static_cast<double>(static_cast<uint64_t>(d))) {
+    return false;
+  }
+  out = static_cast<size_t>(d);
+  return true;
+}
+
 bool parse_shape(const ::minijson::value &v, std::vector<size_t> &dst,
                  std::string *err) {
   // NOTE:
@@ -3661,7 +3678,14 @@ bool parse_shape(const ::minijson::value &v, std::vector<size_t> &dst,
           return false;
         }
 
-        dst.push_back(size_t(*pn));
+        size_t dim = 0;
+        if (!to_size(*pn, dim)) {
+          if (err) {
+            (*err) += "`shape` item must be a non-negative integer.\n";
+          }
+          return false;
+        }
+        dst.push_back(dim);
 
       } else {
         if (err) {
@@ -3697,7 +3721,14 @@ bool parse_data_offsets(const ::minijson::value &v, std::array<size_t, 2> &dst,
           return false;
         }
 
-        dst[cnt] = size_t(*pn);
+        size_t offset = 0;
+        if (!to_size(*pn, offset)) {
+          if (err) {
+            (*err) += "`data_offsets` item must be a non-negative integer.\n";
+          }
+          return false;
+        }
+        dst[cnt] = offset;
 
         cnt++;
 
@@ -4622,23 +4653,31 @@ std::string get_dtype_str(const safetensors::dtype dtype) {
   return "???";
 }
 
-// Empty Tensor returns 0.
-// Zero-rank Tensor reuturns 1(scalar)
-size_t get_shape_size(const tensor_t &t) {
-  if (t.shape.empty()) {
-    return 1;
-  }
-
-  if (t.shape.size() >= kMaxDim) {  // invalid ndim
-    return 0;
+bool checked_shape_size(const tensor_t &t, size_t &out) {
+  if (t.shape.size() > kMaxDim) {  // invalid ndim
+    return false;
   }
 
   size_t sz = 1;
 
   for (size_t i = 0; i < t.shape.size(); i++) {
+    if (t.shape[i] != 0 && sz > std::numeric_limits<size_t>::max() / t.shape[i]) {
+      return false;  // overflow
+    }
     sz *= t.shape[i];
   }
 
+  out = sz;
+  return true;
+}
+
+// Empty Tensor returns 0.
+// Zero-rank Tensor reuturns 1(scalar)
+size_t get_shape_size(const tensor_t &t) {
+  size_t sz = 0;
+  if (!checked_shape_size(t, sz)) {  // invalid ndim or overflow
+    return 0;
+  }
   return sz;
 }
 
@@ -4654,7 +4693,6 @@ bool validate_data_offsets(const safetensors_t &st, std::string &err) {
     databuffersize = st.storage.size();
   }
 
-  size_t ntensors{0};
   // Iterate with key insertion order.
   for (size_t i =0 ;i < st.tensors.size(); i++) {
 
@@ -4667,49 +4705,32 @@ bool validate_data_offsets(const safetensors_t &st, std::string &err) {
       continue;
     }
 
-    if (tensor.data_offsets[0] > tensor.data_offsets[1]) {
-      ss << key << ".data_offsets.BEGIN " << tensor.data_offsets[0]
-         << " must be less than or equal to data_offsets.END "
-         << tensor.data_offsets[1] << "\n";
+    // Validated for every tensor, including the ones whose data size (as derived from the shape)
+    // would be 0.
+    size_t count = 0;
+    const size_t elem = get_dtype_bytes(tensor.dtype);
+    if (!checked_shape_size(tensor, count) || elem == 0 ||
+        count > std::numeric_limits<size_t>::max() / elem) {
+      ss << "Tensor `" << key << "` has an invalid dtype or shape.\n";
       valid = false;
-    }
-
-    size_t tensor_size = get_dtype_bytes(tensor.dtype) * get_shape_size(tensor);
-
-    if (tensor_size == 0) {
-      // OK
       continue;
     }
 
     // data_offsets are absolute offset from the databuffer(file)
-    if (tensor.data_offsets[0] > databuffersize) {
-      ss << "Tensor `" << key << "`.data_offset.BEGIN "
-         << tensor.data_offsets[0] << " exceeds databuffer size "
-         << databuffersize << ".\n";
+    const size_t begin = tensor.data_offsets[0];
+    const size_t end = tensor.data_offsets[1];
+    if (begin > end || end > databuffersize || end - begin != count * elem) {
+      ss << "Tensor `" << key << "` has inconsistent data_offsets [" << begin
+         << ", " << end << ") for " << count * elem
+         << " bytes (databuffer size " << databuffersize << ").\n";
       valid = false;
+      continue;
     }
 
-    if (tensor.data_offsets[1] > databuffersize) {
-      ss << "Tensor `" << key << "`.data_offset.END "
-         << tensor.data_offsets[1] << " exceeds databuffer size "
-         << databuffersize << ".\n";
-      valid = false;
-    }
-
-    size_t data_size = tensor.data_offsets[1] - tensor.data_offsets[0];
-
-    if (tensor_size != data_size) {
-      ss << "Data size mismatch. The size in Tensor `" << key << "` is "
-         << tensor_size << ", but the size from data_offsets is " << data_size
-         << "\n";
-      valid = false;
-    }
-
-    ntensors++;
-    if (ntensors == st.tensors.size()) {
+    if (i + 1 == st.tensors.size()) {
       // Last element's data_offsets[1] must be equal to databuffer size.
-      if (tensor.data_offsets[1] != databuffersize) {
-        ss << "The last tensor's data_offset.END(" << tensor.data_offsets[1]
+      if (end != databuffersize) {
+        ss << "The last tensor's data_offset.END(" << end
            << ") must be equal to databufer size " << databuffersize << ".\n";
         valid = false;
       }

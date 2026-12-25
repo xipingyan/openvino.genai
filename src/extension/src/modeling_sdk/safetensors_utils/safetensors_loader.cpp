@@ -235,6 +235,14 @@ SafetensorsData load_safetensors_file(const std::filesystem::path& file_path) {
         ov::element::Type ov_dtype = convert_dtype(static_cast<int>(tensor.dtype));
         ov::Shape ov_shape(tensor.shape.begin(), tensor.shape.end());
 
+        // Defense in depth: the header was validated by `validate_data_offsets`, but never copy or map more
+        // bytes than the tensor the shape describes can hold.
+        OPENVINO_ASSERT(ov::shape_size(ov_shape) * ov_dtype.size() ==
+                            tensor.data_offsets[1] - tensor.data_offsets[0],
+                        "safetensors: size mismatch for tensor '",
+                        name,
+                        "'");
+
         // Store tensor metadata
         TensorInfo info;
         info.name = name;

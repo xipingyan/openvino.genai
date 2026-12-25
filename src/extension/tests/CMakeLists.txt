@@ -113,9 +113,22 @@ if(TARGET openvino_genai_flashvsr_runtime)
     target_include_directories(ov_genai_flashvsr_runtime_tests PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
     set_target_properties(ov_genai_flashvsr_runtime_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
-    add_test(NAME ov_genai_flashvsr_runtime_tests COMMAND ov_genai_flashvsr_runtime_tests)
-    set_tests_properties(ov_genai_flashvsr_runtime_tests PROPERTIES LABELS "OV_EXT")
+add_test(NAME ov_genai_flashvsr_runtime_tests COMMAND ov_genai_flashvsr_runtime_tests)
+set_tests_properties(ov_genai_flashvsr_runtime_tests PROPERTIES LABELS "OV_EXT")
 endif()
+
+# The vendored safetensors reader must reject a forged header instead of overflowing the `ov::Tensor` it feeds
+# (a rank-8 shape used to bypass every data-offsets check). Needs the OpenVINO runtime only, like the torch pickle
+# reader below, so it does not depend on GENAI_EXT_WITH_CONVERTER.
+add_executable(ov_genai_safetensors_loader_tests
+    families/flashvsr/safetensors_loader_tests.cpp
+    "${GENAI_EXT_ROOT}/src/modeling_sdk/safetensors_utils/safetensors_loader.cpp")
+target_include_directories(ov_genai_safetensors_loader_tests PRIVATE "${GENAI_EXT_ROOT}/src/modeling_sdk")
+target_link_libraries(ov_genai_safetensors_loader_tests PRIVATE openvino::runtime gtest_main)
+set_target_properties(ov_genai_safetensors_loader_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+add_test(NAME ov_genai_safetensors_loader_tests COMMAND ov_genai_safetensors_loader_tests)
+set_tests_properties(ov_genai_safetensors_loader_tests PROPERTIES LABELS "OV_EXT")
 
 # The restricted torch pickle reader of the model converter (G16: a malicious checkpoint must not run anything).
 if(GENAI_EXT_WITH_CONVERTER)
