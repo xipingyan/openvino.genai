@@ -23,32 +23,6 @@ endif()
 set(MOCK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mock_extension")
 set(MOCK_OUT_DIR "${CMAKE_BINARY_DIR}/genai_ext_fixtures")
 
-# The OpenVINO release the host runs on, as a mock declares it in `runtime_extension_target_version` (GA-12 #2), e.g.
-# "2026.5". The host library reads OPENVINO_VERSION_MAJOR/MINOR while compiling, so the accepted value is taken from the
-# same header: `openvino::runtime` is an imported target that carries the OpenVINO include directories.
-set(OV_RUNTIME_VERSION_MAJOR "")
-set(OV_RUNTIME_VERSION_MINOR "")
-if(TARGET openvino::runtime)
-    get_target_property(_ov_runtime_include_dirs openvino::runtime INTERFACE_INCLUDE_DIRECTORIES)
-    foreach(_ov_include_dir IN LISTS _ov_runtime_include_dirs)
-        if(OV_RUNTIME_VERSION_MAJOR STREQUAL "" AND EXISTS "${_ov_include_dir}/openvino/core/version.hpp")
-            file(STRINGS "${_ov_include_dir}/openvino/core/version.hpp" _ov_version_major_line
-                 REGEX "^#define OPENVINO_VERSION_MAJOR ")
-            file(STRINGS "${_ov_include_dir}/openvino/core/version.hpp" _ov_version_minor_line
-                 REGEX "^#define OPENVINO_VERSION_MINOR ")
-            string(REGEX REPLACE "^#define OPENVINO_VERSION_MAJOR +([0-9]+).*" "\\1" OV_RUNTIME_VERSION_MAJOR
-                                 "${_ov_version_major_line}")
-            string(REGEX REPLACE "^#define OPENVINO_VERSION_MINOR +([0-9]+).*" "\\1" OV_RUNTIME_VERSION_MINOR
-                                 "${_ov_version_minor_line}")
-        endif()
-    endforeach()
-endif()
-if(OV_RUNTIME_VERSION_MAJOR STREQUAL "" OR OV_RUNTIME_VERSION_MINOR STREQUAL "")
-    message(FATAL_ERROR "Cannot read OPENVINO_VERSION_MAJOR/OPENVINO_VERSION_MINOR from the include directories of "
-                        "openvino::runtime (have: '${_ov_runtime_include_dirs}')")
-endif()
-set(MOCK_DEFINED_TARGET_VERSION "${OV_RUNTIME_VERSION_MAJOR}.${OV_RUNTIME_VERSION_MINOR}")
-
 # openvino/core/extension_abi.h (OpenVINO developer header) is used only by the dual-entry mocks. It comes from the
 # openvino::core::dev interface target when the OpenVINO build exports it; without it the mocks are built anyway and just
 # do not export the OpenVINO entry points (HAVE_OV_EXTENSION_ABI stays undefined, see mock_extension.cpp). The host tests
@@ -112,23 +86,13 @@ add_mock_extension(mock_nested_cb DEFINITIONS MOCK_TASK="ext_nested_cb")
 add_mock_extension(mock_ok_dup_name DEFINITIONS MOCK_TASK="ext_dup_name" MOCK_NAME="mock_ok")
 add_mock_extension(mock_ok_named DEFINITIONS MOCK_TASK="ext_named" MOCK_NAME="mock_extension_named")
 add_mock_extension(mock_ok_unnamed DEFINITIONS MOCK_TASK="ext_unnamed" MOCK_NAME="")
-# GA-12 #2: the OpenVINO runtime the runtime extensions were built against.
-add_mock_extension(mock_target_ok DEFINITIONS MOCK_TASK="ext_target_ok" MOCK_NAME="mock_target_ok"
-                   MOCK_TARGET_VERSION="${MOCK_DEFINED_TARGET_VERSION}")
-add_mock_extension(mock_target_major DEFINITIONS MOCK_TASK="ext_target_major" MOCK_NAME="mock_target_major"
-                   MOCK_TARGET_VERSION="1.0")
-add_mock_extension(mock_target_future DEFINITIONS MOCK_TASK="ext_target_future" MOCK_NAME="mock_target_future"
-                   MOCK_TARGET_VERSION="2999.0")
-add_mock_extension(mock_target_garbage DEFINITIONS MOCK_TASK="ext_target_garbage" MOCK_NAME="mock_target_garbage"
-                   MOCK_TARGET_VERSION="not-a-version")
-# With a SPI 1.0 sized manifest the appended target version field must not be read at all.
-add_mock_extension(mock_legacy_manifest DEFINITIONS MOCK_TASK="ext_legacy_manifest" MOCK_NAME="mock_legacy_manifest"
-                   MOCK_LEGACY_MANIFEST MOCK_TARGET_VERSION="not-a-version")
 # A second loadable extension: the bare library name / dedup tests must not share a task with a library other tests load.
 add_mock_extension(mock_ok3 DEFINITIONS MOCK_TASK="ext_echo3")
 add_mock_extension(mock_bad_spi DEFINITIONS MOCK_TASK="ext_bad_spi" MOCK_BAD_SPI)
 add_mock_extension(mock_bad_abi DEFINITIONS MOCK_TASK="ext_bad_abi" MOCK_BAD_ABI)
 add_mock_extension(mock_dup_task)                       # same task as mock_ok
+# The same task twice from one Provider: a duplicate registration inside a single extension.
+add_mock_extension(mock_dup_task_in_extension DEFINITIONS MOCK_TASK="ext_dup_task_in_extension" MOCK_DUP_TASK)
 add_mock_extension(mock_no_entry DEFINITIONS MOCK_NO_GENAI_ENTRY)
 add_mock_extension(mock_dual DEFINITIONS MOCK_TASK="ext_dual" MOCK_OV_CREATE_EXTENSIONS)
 add_mock_extension(mock_ov_fail DEFINITIONS MOCK_TASK="ext_ov_fail" MOCK_OV_FAIL)
@@ -139,6 +103,8 @@ add_mock_extension(mock_exporter_dup DEFINITIONS MOCK_TASK="ext_exporter_dup" MO
 # ModelExporter only (no GenericPipelineProvider) / no capability at all / OpenVINO query entry only.
 add_mock_extension(mock_exporter_only DEFINITIONS MOCK_NO_PROVIDER MOCK_EXPORT_TYPE="mock_model_only")
 add_mock_extension(mock_no_capability DEFINITIONS MOCK_NO_PROVIDER)
+# A Provider that declares no task, with no exporter and no Runtime extension dependency: nothing is provided.
+add_mock_extension(mock_no_tasks DEFINITIONS MOCK_NO_TASKS)
 add_mock_extension(mock_ov_query_only DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_OV_QUERY_ONLY)
 # Loaded only through the `extensions` property by one test.
 add_mock_extension(mock_lazy DEFINITIONS MOCK_TASK="ext_lazy")
@@ -174,10 +140,9 @@ endif()
 
 set(MOCK_TARGETS mock_ok mock_ok2 mock_nested_cb mock_ok3 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry
                  mock_dual mock_ov_fail mock_ov_only mock_exporter mock_exporter_dup mock_rt_ext mock_dep_ok
-                 mock_dep_missing mock_undefined_symbol mock_exporter_only mock_no_capability mock_ov_query_only
-                 mock_lazy mock_no_tasks_exporter mock_no_tasks_dep
-                 mock_ok_dup_name mock_ok_named mock_ok_unnamed mock_target_ok mock_target_major mock_target_future
-                 mock_target_garbage mock_legacy_manifest)
+                 mock_dep_missing mock_undefined_symbol mock_exporter_only mock_no_capability mock_no_tasks
+                 mock_ov_query_only mock_lazy mock_no_tasks_exporter mock_no_tasks_dep
+                 mock_ok_dup_name mock_ok_named mock_ok_unnamed mock_dup_task_in_extension)
 if(MOCK_OV_DEV_API_TARGET)
     list(APPEND MOCK_TARGETS mock_ov_forwarder)
 endif()
@@ -255,36 +220,34 @@ add_test(NAME ov_genai_host_abi_tag_tests COMMAND ov_genai_host_abi_tag_tests)
 set_tests_properties(ov_genai_host_abi_tag_tests PROPERTIES LABELS "OV_EXT")
 
 add_host_test(ov_genai_host_ext_conflict_tests host/host_ext_conflict_tests.cpp)
-target_compile_definitions(ov_genai_host_ext_conflict_tests PRIVATE MOCK_HOST_OV_VERSION="${MOCK_DEFINED_TARGET_VERSION}")
 
-# GA-15: `library_stem` is the dedup key of the Runtime extensions the host registers, and a unit testable pure
-# function: the test compiles it a second time from the source tree instead of linking it out of libopenvino_genai.
-add_executable(ov_genai_host_library_stem_tests host/host_library_stem_tests.cpp
-               "${OpenVINOGenAI_SOURCE_DIR}/src/cpp/src/extension_host/library_stem.cpp")
-target_include_directories(ov_genai_host_library_stem_tests
-    PRIVATE "${OpenVINOGenAI_SOURCE_DIR}/src/cpp/src")
-target_link_libraries(ov_genai_host_library_stem_tests PRIVATE gtest_main)
-set_target_properties(ov_genai_host_library_stem_tests PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
-add_test(NAME ov_genai_host_library_stem_tests COMMAND ov_genai_host_library_stem_tests)
-set_tests_properties(ov_genai_host_library_stem_tests PROPERTIES LABELS "OV_EXT")
-
-if(ENABLE_PYTHON AND TARGET py_openvino_genai AND Python3_EXECUTABLE)
+if(ENABLE_PYTHON)
+    # ENABLE_PYTHON=ON with a missing binding target or interpreter is a broken build, not a reason to skip silently.
+    if(NOT TARGET py_openvino_genai)
+        message(FATAL_ERROR "ENABLE_PYTHON=ON but the target py_openvino_genai does not exist: the Python extension "
+                            "tests cannot be registered")
+    endif()
+    if(NOT Python3_EXECUTABLE)
+        message(FATAL_ERROR "ENABLE_PYTHON=ON but Python3_EXECUTABLE is not set: the Python extension tests cannot run")
+    endif()
     add_test(NAME ov_genai_host_ext_python_tests
              COMMAND ${CMAKE_COMMAND} -E env
                      MOCK_EXT_DIR=${MOCK_OUT_DIR}
                      OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
                      ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/python/test_generic_pipeline.py")
     set_tests_properties(ov_genai_host_ext_python_tests PROPERTIES LABELS "OV_EXT")
+
+    # `genai-cli export --extension` against the mock exporter (CPU only, no model data): the mock is the extension that
+    # owns `mock_model`, so no reference extension library is needed. The CLI sources are imported from the source tree.
+    add_test(NAME ov_genai_ext_cli_export_mock_python_tests
+             COMMAND ${CMAKE_COMMAND} -E env
+                     MOCK_EXT_DIR=${MOCK_OUT_DIR}
+                     MOCK_EXPORTER=$<TARGET_FILE:mock_exporter>
+                     OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
+                     GENAI_PY_SRC=${OpenVINOGenAI_SOURCE_DIR}/src/python
+                     ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/python/test_genai_cli_export.py")
+    set_tests_properties(ov_genai_ext_cli_export_mock_python_tests PROPERTIES LABELS "OV_EXT")
 endif()
 
-# Host layer tests: they run without the extension library (ENABLE_GENAI_EXTENSION=OFF) and gate the extension CI.
+# Host layer tests: they run without a reference extension library and gate the extension CI.
 set_tests_properties(ov_genai_host_ext_tests ov_genai_host_ext_conflict_tests PROPERTIES LABELS "OV_EXT")
-
-find_package(Python3 QUIET COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME ov_genai_ext_purity_check
-             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_purity.py"
-                     --extension-sources)
-    set_tests_properties(ov_genai_ext_purity_check PROPERTIES LABELS "OV_EXT")
-endif()

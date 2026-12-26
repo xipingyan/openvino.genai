@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "openvino/genai/extension_sdk/extension_sdk.hpp"
@@ -34,16 +35,32 @@ struct LoadedExtension {
     std::string version;
     extension_sdk::IExtensionModule* module = nullptr;
     void (*destroy)(extension_sdk::IExtensionModule*) = nullptr;
-    extension_sdk::IGenericPipelineProvider* provider = nullptr;
-    std::vector<std::string> tasks;
-    extension_sdk::IModelExporter* exporter = nullptr;  // optional capability
-    std::vector<std::string> model_types;               // declared by `exporter`
     std::vector<std::string> runtime_extension_sonames;
+};
+
+/** The kind of a key of the extension index: a task or a model type. */
+enum class KeyKind : uint32_t {
+    Task = 1,       // the key is a `declared_tasks()` entry of an IGenericPipelineProvider
+    ModelType = 2,  // the key is a `declared_model_types()` entry of an IModelExporter
+};
+
+/** One key of the extension index: which extension serves `(first, second)`. */
+using CapabilityKey = std::pair<KeyKind, std::string>;
+
+/**
+ * One entry of the extension index: the extension and the capability object that serves the key, typed by the kind of
+ * the key.
+ */
+struct CapabilityEntry {
+    std::shared_ptr<LoadedExtension> extension;
+    extension_sdk::IGenericPipelineProvider* provider = nullptr;  // KeyKind::Task
+    extension_sdk::IModelExporter* exporter = nullptr;            // KeyKind::ModelType
 };
 
 struct RouteMatch {
     std::shared_ptr<LoadedExtension> extension;
     std::string task;
+    extension_sdk::IGenericPipelineProvider* provider = nullptr;
 };
 
 /**
@@ -54,7 +71,11 @@ class ExtensionRegistry {
 public:
     static ExtensionRegistry& instance();
 
-    /** Loads a library, runs the GenAI handshake and / or hands it to the OpenVINO Core. */
+    /**
+     * Loads an extension library. A library that exports the GenAI entry point runs the GenAI handshake and registers
+     * the Runtime extension it declares. Any other library is handed to the OpenVINO Core with the argument the caller
+     * gave, unchanged and without a duplicate check of the host, like `ov::Core::add_extension()`.
+     */
     void add_library(const std::filesystem::path& library_path);
 
     /**
@@ -66,7 +87,8 @@ public:
     /**
      * Converts a checkpoint with the extension that declares `model_type`, or returns nullopt if no loaded extension
      * does. `options` are the user's genai-cli export options (canonical values). Throws if the extension rejects them
-     * or the conversion fails. The returned report gets the key `ov_extensions` (loaded OpenVINO runtime extensions).
+     * or the conversion fails. The returned report gets the key `ov_extensions`: every library this process registered
+     * with the Core, report only (no library is deduplicated by it).
      */
     std::optional<ov::AnyMap> export_model(const std::string& model_type,
                                            const std::filesystem::path& model_dir,
@@ -82,9 +104,13 @@ private:
 
     std::mutex m_mutex;
     std::set<std::filesystem::path> m_paths;
-    std::vector<std::filesystem::path> m_ov_extension_paths;  // libraries registered with the OpenVINO Core
-    std::set<std::filesystem::path> m_dependency_paths;  // registered because a GenAI extension declares them
+    // Every path handed to the Core of this process, in order and without duplicates: the Runtime extensions the GenAI
+    // extensions declare, and the libraries of the OpenVINO channel. Reported by export_model(), never a dedup key.
+    std::vector<std::filesystem::path> m_ov_extension_paths;
     std::vector<std::shared_ptr<LoadedExtension>> m_extensions;
+    // The single index of the host: `(kind, key)` -> who serves it. Conflicting registrations are rejected against
+    // this map only.
+    std::map<CapabilityKey, CapabilityEntry> m_capabilities;
 };
 
 }  // namespace detail

@@ -12,14 +12,13 @@
 //   MOCK_OV_QUERY_ONLY     also exports `ov_query_runtime_extension` (fails the OpenVINO handshake)
 //   MOCK_NO_PROVIDER       does not offer the GenericPipelineProvider capability
 //   MOCK_NO_TASKS          offers a GenericPipelineProvider that declares no task
+//   MOCK_DUP_TASK          the Provider declares its task twice: a duplicate registration inside one extension
 //   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
 //   MOCK_DEP_SONAME        declares this library as a Runtime extension dependency in the manifest
 //   MOCK_DEP_LINKED        also references a symbol of that library, so it is a DT_NEEDED of this one
 //   MOCK_DEP_MODULE        Windows only, with MOCK_FORWARD_OV_ENTRY: module name that defines create_extensions
 //   MOCK_UNDEFINED_SYMBOL  references a function that nothing provides (RTLD_NOW must reject the load)
 //   MOCK_NAME              manifest `name` (default "mock_extension"); two libraries with the same name are a conflict
-//   MOCK_TARGET_VERSION    manifest `runtime_extension_target_version` (default: field left null)
-//   MOCK_LEGACY_MANIFEST   reports a SPI 1.0 `struct_size` (before the target version field) and leaves it null
 
 #include <cstring>
 #include <filesystem>
@@ -319,6 +318,8 @@ public:
     std::vector<std::string> declared_tasks() const override {
 #ifdef MOCK_NO_TASKS
         return {};
+#elif defined(MOCK_DUP_TASK)
+        return {MOCK_TASK, MOCK_TASK};
 #else
         return {MOCK_TASK};
 #endif
@@ -389,21 +390,21 @@ public:
 #endif
         return "mock_extension_" MOCK_TASK;
     }
-    void* query_capability(CapabilityId id) noexcept override {
-#ifndef MOCK_NO_PROVIDER
-        if (id == CapabilityId::GenericPipelineProvider) {
-            return static_cast<IGenericPipelineProvider*>(&m_provider);
+    void register_capabilities(IRegistrar& registrar) override {
+        if (m_register_calls++ > 0) {
+            throw std::runtime_error("register_capabilities() called more than once");
         }
+#ifndef MOCK_NO_PROVIDER
+        registrar.add_generic_pipeline_provider(&m_provider);
 #endif
 #ifdef MOCK_EXPORT_TYPE
-        if (id == CapabilityId::ModelExporter) {
-            return static_cast<IModelExporter*>(&m_exporter);
-        }
+        registrar.add_model_exporter(&m_exporter);
 #endif
-        return nullptr;
     }
 
 private:
+    // The host calls register_capabilities() once per module: a second call is a host bug this mock reports.
+    int m_register_calls = 0;
     EchoProvider m_provider;
 #ifdef MOCK_EXPORT_TYPE
     MockExporter m_exporter;
@@ -415,15 +416,9 @@ private:
 #ifndef MOCK_NO_GENAI_ENTRY
 extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiExtensionHostInfo* host,
                                                                   OvGenaiExtensionManifest* out) noexcept {
-    if (!host || !out || host->struct_size < sizeof(OvGenaiExtensionHostInfo)) {
+    if (!host || !out) {
         return OV_GENAI_EXT_ERR_BAD_ARGS;
     }
-#    ifdef MOCK_LEGACY_MANIFEST
-    // SPI 1.0 manifest: the host must not read the appended target version field of such a manifest.
-    out->struct_size = OV_GENAI_EXTENSION_MANIFEST_TARGET_VERSION_OFFSET;
-#    else
-    out->struct_size = sizeof(OvGenaiExtensionManifest);
-#    endif
 #    ifdef MOCK_BAD_SPI
     out->spi_major = OV_GENAI_EXTENSION_SDK_SPI_MAJOR + 1;
 #    else
@@ -437,9 +432,6 @@ extern "C" OV_GENAI_EXTENSION_EXPORT int ov_genai_query_extension(const OvGenaiE
 #    endif
     out->name = MOCK_NAME;
     out->version = "1";
-#    ifdef MOCK_TARGET_VERSION
-    out->runtime_extension_target_version = MOCK_TARGET_VERSION;
-#    endif
 #    ifdef MOCK_DEP_SONAME
     static const char* const kDeps[] = {MOCK_DEP_SONAME};
     out->runtime_extension_sonames = kDeps;
