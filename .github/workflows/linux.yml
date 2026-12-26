@@ -1195,7 +1195,7 @@ jobs:
 
       # The Python OV_EXT tests (GenericPipeline, genai-cli export) need numpy next to the built bindings.
       - name: Install numpy (Python extension tests)
-        run: python3 -m pip install --disable-pip-version-check numpy
+        run: python3 -m pip install --disable-pip-version-check numpy pyyaml
 
       - name: CMake Build (ENABLE_TESTS=ON)
         run: |
@@ -1203,6 +1203,7 @@ jobs:
           cmake -DOpenVINODeveloperPackage_DIR=${{ env.INSTALL_DIR }}/developer_package/cmake \
                 -DENABLE_PYTHON=ON \
                 -DENABLE_TESTS=ON \
+                -DENABLE_GENAI_EXTENSION=ON -DGENAI_EXT_WITH_DEMO_FAMILY=ON \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
                 -DCMAKE_C_COMPILER_LAUNCHER=sccache \

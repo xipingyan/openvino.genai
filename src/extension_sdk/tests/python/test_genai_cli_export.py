@@ -145,9 +145,6 @@ class MockExtensionExportTest(ExportTestBase):
         message = self.rejected()  # no callback: bare --extension still reaches export_with_extensions
         self.assertIn("no loaded extension converts `llama` models", message)
         self.assertIn("mock_model", message)  # the model types the loaded extensions declare
-        # The declared types are process-wide (FlashvsrOptionsTest loads the extension of this process too), so no
-        # assertion on an absent type: only the reported model_type itself must be listed as unclaimed.
-        self.assertNotIn("converts `flashvsr` models", message)
 
     def test_main_does_not_fall_back_to_optimum_cli_for_an_unclaimed_model_type(self):
         """--extension is an explicit request: genai-cli exits 2 before optimum-cli is even considered."""
@@ -334,8 +331,9 @@ class MockExtensionExportTest(ExportTestBase):
         self.assertEqual(extension_export._user_options(parser, args), {"weight_format": "int8"})
 
     def test_openvino_exception_prefixes_are_removed(self):
-        error = RuntimeError("GenAI extension '/x.so': Exception from /src/a.cpp:16:\nCheck 'a == b' failed at /src/b.cpp:62: "
-                             "FlashVSR models do not support it")
+        error = RuntimeError(
+            "GenAI extension '/x.so': Exception from /src/a.cpp:16:\nCheck 'a == b' failed at /src/b.cpp:62: "
+            "FlashVSR models do not support it")
         self.assertEqual(extension_export._message(error), "GenAI extension '/x.so': FlashVSR models do not support it")
 
     def test_strip_extension_args(self):

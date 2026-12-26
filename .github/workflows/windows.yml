@@ -1181,7 +1181,7 @@ jobs:
       # The Python OV_EXT tests (GenericPipeline, genai-cli export) need numpy next to the built bindings.
       - name: Install numpy (Python extension tests)
         shell: pwsh
-        run: python -m pip install --disable-pip-version-check numpy
+        run: python -m pip install --disable-pip-version-check numpy pyyaml
 
       - name: Configure Developer Command Prompt for Microsoft Visual C++
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
@@ -1198,6 +1198,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=${{ matrix.build-type }} `
             -DENABLE_PYTHON=ON `
             -DENABLE_TESTS=ON `
+            -DENABLE_GENAI_EXTENSION=ON -DGENAI_EXT_WITH_DEMO_FAMILY=ON `
             -S ${{ env.SRC_DIR }} `
             -B ${{ env.BUILD_DIR }}
           if ($LASTEXITCODE -ne 0) { exit 1 }

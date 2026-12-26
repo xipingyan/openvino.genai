@@ -43,9 +43,22 @@ if(TARGET openvino_genai_extension AND GENAI_EXT_WITH_DEMO_FAMILY)
     endif()
 endif()
 
-# genai-cli export --extension is registered by the SDK tests (ov_genai_ext_cli_export_mock_python_tests, against
-# mock_exporter): the suite no longer reads GENAI_EXT_LIBRARY, so a registration here would run it without the
-# environment it needs.
+# genai-cli export --extension: the bridge itself is gated by the SDK tests (ov_genai_ext_cli_export_mock_python_tests,
+# against mock_exporter). This registration adds the reference extension on top, which selects the FlashVSR policy cases
+# of the same suite; GENAI_EXT_WITH_CONVERTER tells them whether the model converter was built in. The SDK fixtures the
+# suite loads always live in genai_ext_fixtures (MOCK_OUT_DIR is local to src/extension_sdk/tests).
+if(TARGET openvino_genai_extension AND ENABLE_PYTHON AND TARGET py_openvino_genai AND Python3_EXECUTABLE)
+    add_test(NAME ov_genai_ext_cli_export_python_tests
+             COMMAND ${CMAKE_COMMAND} -E env
+                     GENAI_EXT_LIBRARY=$<TARGET_FILE:openvino_genai_extension>
+                     GENAI_EXT_WITH_CONVERTER=${GENAI_EXT_WITH_CONVERTER}
+                     MOCK_EXT_DIR=${CMAKE_BINARY_DIR}/genai_ext_fixtures
+                     MOCK_EXPORTER=$<TARGET_FILE:mock_exporter>
+                     OV_GENAI_PY_DIR=$<TARGET_FILE_DIR:py_openvino_genai>
+                     GENAI_PY_SRC=${OpenVINOGenAI_SOURCE_DIR}/src/python
+                     ${Python3_EXECUTABLE} "${OpenVINOGenAI_SOURCE_DIR}/src/extension_sdk/tests/python/test_genai_cli_export.py")
+    set_tests_properties(ov_genai_ext_cli_export_python_tests PROPERTIES LABELS "OV_EXT")
+endif()
 
 # Capability layer tests (CPU only, no model data).
 add_executable(ov_genai_capability_tests capabilities/capability_registry_tests.cpp)
