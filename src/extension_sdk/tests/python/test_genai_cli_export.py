@@ -65,8 +65,17 @@ class ExportTestBase(unittest.TestCase):
     def args(self, *argv):
         parser = cli_main._build_parser()
         args = parser.parse_args(
-            ["export", "-m", str(self.checkpoint), "--extension",
-             GENAI_EXT_LIBRARY, "--extension", MOCK_EXPORTER, *argv, str(self.output)]
+            [
+                "export",
+                "-m",
+                str(self.checkpoint),
+                "--extension",
+                GENAI_EXT_LIBRARY,
+                "--extension",
+                MOCK_EXPORTER,
+                *argv,
+                str(self.output),
+            ]
         )
         return parser, args
 
@@ -140,8 +149,10 @@ class MockExtensionExportTest(ExportTestBase):
         self.checkpoint_with("mock_model")
         options = {"fail_after_write": True}
         stderr = io.StringIO()
-        with mock.patch.object(extension_export, "_user_options", return_value=options), \
-                contextlib.redirect_stderr(stderr):
+        with (
+            mock.patch.object(extension_export, "_user_options", return_value=options),
+            contextlib.redirect_stderr(stderr),
+        ):
             self.assertEqual(self.export(), 1)
         self.assertIn("conversion failed", stderr.getvalue())
         self.assertFalse(self.output.exists())
@@ -179,8 +190,10 @@ class MockExtensionExportTest(ExportTestBase):
         def fake_compress(report, bundle):
             calls.append(([s["name"] for s in report["submodels"] if "compression" in s], Path(bundle)))
 
-        with mock.patch.object(extension_export, "_compress_submodels", side_effect=fake_compress), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with (
+            mock.patch.object(extension_export, "_compress_submodels", side_effect=fake_compress),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
             self.assertEqual(self.export("--weight-format", "int8"), 0)
         self.assertEqual([names for names, _ in calls], [["dit"]])
         # Compressed in the staging directory, before the move. The directory is unique (tempfile.mkdtemp), never the
@@ -191,8 +204,16 @@ class MockExtensionExportTest(ExportTestBase):
 
     def test_main_converts_before_the_export_requirements_are_checked(self):
         self.checkpoint_with("mock_model")
-        argv = ["export", "-m", str(self.checkpoint), "--extension",
-                GENAI_EXT_LIBRARY, "--extension", MOCK_EXPORTER, str(self.output)]
+        argv = [
+            "export",
+            "-m",
+            str(self.checkpoint),
+            "--extension",
+            GENAI_EXT_LIBRARY,
+            "--extension",
+            MOCK_EXPORTER,
+            str(self.output),
+        ]
         # torch / transformers / nncf are not installed here: reaching the requirements check would exit with code 2.
         with mock.patch.object(cli_main, "_missing_export_requirements", side_effect=AssertionError("checked")):
             with contextlib.redirect_stderr(io.StringIO()):
@@ -220,8 +241,10 @@ class MockExtensionExportTest(ExportTestBase):
         staging_left.mkdir()
         (staging_left / "keep.txt").write_text("not ours")
         options = {"fail_after_write": True}
-        with mock.patch.object(extension_export, "_user_options", return_value=options), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with (
+            mock.patch.object(extension_export, "_user_options", return_value=options),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
             self.assertEqual(self.export(), 1)
         self.assertEqual((staging_left / "keep.txt").read_text(), "not ours")
         self.assertFalse(self.output.exists())
@@ -235,14 +258,24 @@ class MockExtensionExportTest(ExportTestBase):
         def host_export(*args):
             calls.append(args)
             if len(args) == 5:  # the dry run (options, dry_run=True)
-                return {"submodels": [{"name": "dit", "file": "dit.xml",
-                                       "compression": {"mode": "int8_asym", "ratio": 1.0, "group_size": -1}}]}
+                return {
+                    "submodels": [
+                        {
+                            "name": "dit",
+                            "file": "dit.xml",
+                            "compression": {"mode": "int8_asym", "ratio": 1.0, "group_size": -1},
+                        }
+                    ]
+                }
             raise AssertionError("the conversion must not start")
 
-        with mock.patch.object(extension_export, "_host") as host_module, \
-                mock.patch.object(extension_export.importlib.util, "find_spec", return_value=None):
-            host_module.return_value = types.SimpleNamespace(add_extension=lambda library: None,
-                                                            export_model_with_extensions=host_export)
+        with (
+            mock.patch.object(extension_export, "_host") as host_module,
+            mock.patch.object(extension_export.importlib.util, "find_spec", return_value=None),
+        ):
+            host_module.return_value = types.SimpleNamespace(
+                add_extension=lambda library: None, export_model_with_extensions=host_export
+            )
             with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
                 self.export()
         self.assertEqual(error.exception.code, 2)
@@ -259,16 +292,19 @@ class MockExtensionExportTest(ExportTestBase):
         def fake_compress(report, bundle):
             calls.append([s["name"] for s in report["submodels"] if "compression" in s])
 
-        with mock.patch.object(extension_export.importlib.util, "find_spec", return_value=object()), \
-                mock.patch.object(extension_export, "_compress_submodels", side_effect=fake_compress), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with (
+            mock.patch.object(extension_export.importlib.util, "find_spec", return_value=object()),
+            mock.patch.object(extension_export, "_compress_submodels", side_effect=fake_compress),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
             self.assertEqual(self.export("--weight-format", "int8"), 0)
         self.assertEqual(calls, [["dit"]])
 
     def test_non_export_options_are_not_forwarded_to_the_extension(self):
         """GA-13: cache_dir / task / library configure genai-cli, not the extension conversion."""
-        parser, args = self.args("--cache_dir", str(self.root / "hub"), "--task", "text-generation",
-                                 "--library", "transformers")
+        parser, args = self.args(
+            "--cache_dir", str(self.root / "hub"), "--task", "text-generation", "--library", "transformers"
+        )
         options = extension_export._user_options(parser, args)
         for key in ("cache_dir", "task", "library", "extension", "model", "output", "command"):
             self.assertNotIn(key, options)
@@ -329,12 +365,20 @@ class CompressSubmodelsTest(unittest.TestCase):
             report = {
                 "ov_extensions": ["/x/libopenvino_runtime_extension.so"],
                 "submodels": [
-                    {"name": "dit", "file": "dit.xml", "compression": {"mode": "int8_asym", "ratio": 1.0, "group_size": -1}},
+                    {
+                        "name": "dit",
+                        "file": "dit.xml",
+                        "compression": {"mode": "int8_asym", "ratio": 1.0, "group_size": -1},
+                    },
                     {"name": "small", "file": "small.xml"},
                 ],
             }
-            with mock.patch.dict(sys.modules, {"openvino": fake_ov, "openvino_genai._cli.exporters.common": fake_common}), \
-                    contextlib.redirect_stderr(io.StringIO()):
+            with (
+                mock.patch.dict(
+                    sys.modules, {"openvino": fake_ov, "openvino_genai._cli.exporters.common": fake_common}
+                ),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
                 extension_export._compress_submodels(report, bundle)
 
             self.assertEqual(events[0], ("add_extension", "/x/libopenvino_runtime_extension.so"))

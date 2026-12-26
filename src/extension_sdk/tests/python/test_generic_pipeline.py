@@ -10,6 +10,7 @@ Environment:
 
 import gc
 import os
+import pathlib
 import sys
 import tempfile
 import threading
@@ -27,7 +28,8 @@ MOCK_EXT_DIR = os.environ["MOCK_EXT_DIR"]
 
 
 def mock_path(name):
-    return os.path.join(MOCK_EXT_DIR, name + ".so")
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    return os.path.join(MOCK_EXT_DIR, name + suffix)
 
 
 def model_dir(name, task="ext_echo"):
@@ -49,7 +51,8 @@ class GenericPipelineTest(unittest.TestCase):
         ov_genai.dev.add_extension(mock_path("mock_ok"))
 
     def test_add_extension_rejects_bad_library(self):
-        with self.assertRaisesRegex(RuntimeError, "not an OpenVINO / GenAI extension"):
+        # A library with no entry of its own goes to the OpenVINO Core (D5), whose loader refuses it.
+        with self.assertRaises(RuntimeError):
             ov_genai.dev.add_extension(mock_path("mock_no_entry"))
         with self.assertRaisesRegex(RuntimeError, "SPI version mismatch"):
             ov_genai.dev.add_extension(mock_path("mock_bad_spi"))
@@ -73,11 +76,23 @@ class GenericPipelineTest(unittest.TestCase):
         contiguous = np.arange(4, dtype=np.float32) + 100.0
         nested_strided = np.arange(8, dtype=np.float32)[::2]
         nested_contiguous = np.arange(3, dtype=np.float32) + 200.0
-        original = {name: arr.copy() for name, arr in
-                    [("weights", strided), ("scale", contiguous),
-                     ("cfg.w", nested_strided), ("cfg.c", nested_contiguous)]}
-        pipe = ov_genai.dev.GenericPipeline(model_dir("np_props"), "CPU", weights=strided, scale=contiguous,
-                                            cfg={"w": nested_strided, "c": nested_contiguous}, depth=2)
+        original = {
+            name: arr.copy()
+            for name, arr in [
+                ("weights", strided),
+                ("scale", contiguous),
+                ("cfg.w", nested_strided),
+                ("cfg.c", nested_contiguous),
+            ]
+        }
+        pipe = ov_genai.dev.GenericPipeline(
+            model_dir("np_props"),
+            "CPU",
+            weights=strided,
+            scale=contiguous,
+            cfg={"w": nested_strided, "c": nested_contiguous},
+            depth=2,
+        )
         self.assertEqual(pipe.task_type(), "ext_echo")
         self.assertEqual(pipe.generate()["prop_keys"], ["cfg", "depth", "scale", "weights"])
 
@@ -102,8 +117,18 @@ class GenericPipelineTest(unittest.TestCase):
     def test_scalar_and_container_conversion(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("conv"), "CPU")
         out = pipe.generate(
-            {"i": 7, "f": 1.5, "b": True, "s": "txt", "np_i": np.int32(5), "vi": [1, 2], "vd": [1, 2.5],
-             "vs": ["a"], "m": {"inner": 3}, "vm": [{"k": 1}]},
+            {
+                "i": 7,
+                "f": 1.5,
+                "b": True,
+                "s": "txt",
+                "np_i": np.int32(5),
+                "vi": [1, 2],
+                "vd": [1, 2.5],
+                "vs": ["a"],
+                "m": {"inner": 3},
+                "vm": [{"k": 1}],
+            },
         )
         self.assertEqual(out["type_of_i"], "int64")
         self.assertEqual(out["type_of_f"], "double")
@@ -137,6 +162,60 @@ class GenericPipelineTest(unittest.TestCase):
         np.testing.assert_array_equal(arr, np.arange(16, dtype=np.float32))
         self.assertFalse(arr.flags.owndata)
 
+    def test_passthrough_output_does_not_borrow_input(self):
+        """The input tensor is a view of the numpy buffer (or of the contiguous copy that dies with the call), so an
+        output the extension returns as is must be detached from it before the call returns."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("passthrough"), "CPU")
+        arr = np.arange(8, dtype=np.float32)
+        out = pipe.generate(x=arr)
+        self.assertFalse(np.shares_memory(out["x"], arr))
+        out = pipe.generate(x=arr[::2])  # strided: the contiguous copy dies with the call
+        gc.collect()
+        np.testing.assert_array_equal(out["x"], [0, 2, 4, 6])
+
+    def test_nested_passthrough_output_does_not_borrow_input(self):
+        """A tensor inside an output map, or inside a list of maps, is detached like a top level one: the echo runner
+        returns the input dict as is, so a nested output would otherwise be a view of the caller's buffer."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("nested_passthrough"), "CPU")
+        arr = np.arange(8, dtype=np.float32)
+        out = pipe.generate(m={"y": arr}, vm=[{"y": arr}])
+        self.assertFalse(np.shares_memory(out["m"]["y"], arr))
+        self.assertFalse(np.shares_memory(out["vm"][0]["y"], arr))
+
+    def test_nested_input_echoed_to_top_level_output_does_not_borrow(self):
+        """The echo runner answers `nested_tensor` with the tensor of the map it was given: the ranges of an input one
+        level down are borrowed as well."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("nested_input_echo"), "CPU")
+        arr = np.arange(8, dtype=np.float32)
+        out = pipe.generate(nested_map={"y": arr}, nested_tensor=True)
+        self.assertFalse(np.shares_memory(out["tensor"], arr))
+        np.testing.assert_array_equal(out["tensor"], arr)
+
+    def test_chunk_does_not_borrow_input(self):
+        """The mock streams the `chunk` template as it is, so its tensor is the input tensor: the chunk the callback
+        keeps must hold a copy of the memory instead."""
+        pipe = ov_genai.dev.GenericPipeline(model_dir("chunk_passthrough"), "CPU")
+        chunks = []
+
+        def cb(chunk):
+            chunks.append(chunk)
+            return True
+
+        arr = np.arange(4, dtype=np.float32)
+        pipe.generate(chunk={"t": arr}, video_streamer=cb)
+        self.assertEqual(len(chunks), 1)
+        arr[...] = -1
+        np.testing.assert_array_equal(chunks[0]["t"], [0, 1, 2, 3])
+
+    def test_extensions_property(self):
+        """`extensions` keeps the conversion every other pipeline uses for that property: a list of paths or pathlib
+        paths, not a canonical value."""
+        for value in (mock_path("mock_ok"), pathlib.Path(mock_path("mock_ok"))):
+            pipe = ov_genai.dev.GenericPipeline(model_dir("extprop"), "CPU", extensions=[value])
+            self.assertEqual(pipe.generate()["prop_keys"], [])
+        with self.assertRaisesRegex(TypeError, "extensions must be a list"):
+            ov_genai.dev.GenericPipeline(model_dir("extprop"), "CPU", extensions="x.so")
+
     def test_empty_tensor_dropped(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("empty"), "CPU")
         self.assertNotIn("empty", pipe.generate(empty_tensor=True))
@@ -155,6 +234,12 @@ class GenericPipelineTest(unittest.TestCase):
             pipe.generate(z=np.complex64(1 + 2j))
         with self.assertRaisesRegex(TypeError, "unsupported numpy scalar dtype"):
             pipe.generate(z=np.datetime64("2026-01-01"))
+        # An empty list has no element type: guessing one (int64, never produced by this conversion for a C++ caller)
+        # would hand the extension a value the caller never wrote.
+        with self.assertRaisesRegex(TypeError, "inputs.x: an empty list has no element type"):
+            pipe.generate(x=[])
+        with self.assertRaisesRegex(TypeError, "inputs.m.v: an empty list"):
+            pipe.generate(m={"v": ()})
 
     def test_extension_exception_translated(self):
         pipe = ov_genai.dev.GenericPipeline(model_dir("throw"), "CPU")
@@ -215,15 +300,25 @@ class GenericPipelineTest(unittest.TestCase):
         tensor = np.arange(4, dtype=np.float32).reshape(2, 2)
         out = pipe.generate(
             video_streamer=cb,
-            chunk={"i": 7, "u": 2**63 + 1, "f": 1.5, "b": True, "s": "txt", "t": tensor,
-                   "nested": {"deep": {"d": 2.5}}, "vm": [{"k": 1}]},
+            chunk={
+                "i": 7,
+                "u": 2**63 + 1,
+                "f": 1.5,
+                "b": True,
+                "s": "txt",
+                "t": tensor,
+                "nested": {"deep": {"d": 2.5}},
+                "vm": [{"k": 1}],
+            },
         )
         self.assertEqual(len(seen), 1)
         chunk = seen[0]
         self.assertNotIn("chunk", out)  # the template is not echoed back either
         self.assertNotIn("video_streamer", out)  # the callback itself is never echoed back
-        self.assertEqual({k: type(v) for k, v in chunk.items() if k != "t"},
-                         {"i": int, "u": int, "f": float, "b": bool, "s": str, "nested": dict, "vm": list})
+        self.assertEqual(
+            {k: type(v) for k, v in chunk.items() if k != "t"},
+            {"i": int, "u": int, "f": float, "b": bool, "s": str, "nested": dict, "vm": list},
+        )
         self.assertEqual(chunk["i"], 7)
         self.assertEqual(chunk["u"], 2**63 + 1)  # beyond int64: the canonical uint64_t slot survives the conversion
         self.assertEqual(chunk["f"], 1.5)
@@ -297,8 +392,9 @@ class GenericPipelineTest(unittest.TestCase):
     def test_numpy_scalar_in_a_list_is_normalized_not_a_tensor(self):
         """np.int64 inside a list is the Python spelling of an int: the list stays a vector, not a vector<Tensor>."""
         pipe = ov_genai.dev.GenericPipeline(model_dir("nplist"), "CPU")
-        out = pipe.generate(vi=[np.int64(1), np.int64(2)], vu=[np.uint64(3), np.uint64(4)],
-                            vf=[np.float32(1.5), np.float32(2.5)])
+        out = pipe.generate(
+            vi=[np.int64(1), np.int64(2)], vu=[np.uint64(3), np.uint64(4)], vf=[np.float32(1.5), np.float32(2.5)]
+        )
         self.assertEqual(out["type_of_vi"], "vec_int64")
         self.assertEqual(out["vi"], [1, 2])
         # An all unsigned list keeps the full uint64 range, exactly like a single np.uint64 scalar (see u above); a signed

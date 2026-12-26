@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <variant>
@@ -17,6 +18,7 @@
 
 #include "openvino/core/except.hpp"
 #include "openvino/genai/dev/generic_streamer.hpp"
+#include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace ov {
@@ -66,6 +68,113 @@ bool convert_vector(const ov::Any& value, ov::Any& out) {
 }
 
 ov::Any canonicalize_any(const ov::Any& value, const std::string& path, const Context& ctx);
+
+// The bytes a plain tensor occupies. A remote tensor has no host pointer, and an empty one has no range at all.
+std::pair<const uint8_t*, const uint8_t*> byte_range(const ov::Tensor& tensor) {
+    if (!tensor || tensor.is<ov::RemoteTensor>() || tensor.get_size() == 0) {
+        return {nullptr, nullptr};
+    }
+    const auto type = tensor.get_element_type();
+    const uint8_t* begin;
+    size_t bytes = tensor.get_byte_size();
+    if (type == ov::element::string) {
+        begin = reinterpret_cast<const uint8_t*>(tensor.data<std::string>());
+    } else {
+        begin = static_cast<const uint8_t*>(tensor.data());
+        if (type.bitwidth() >= 8) {
+            // A strided (ROI) view spans more than get_byte_size(), which covers the elements of the innermost rows only.
+            const auto& shape = tensor.get_shape();
+            const auto strides = tensor.get_strides();
+            bytes = type.size();
+            for (size_t i = 0; i < shape.size(); ++i) {
+                bytes += (shape[i] - 1) * strides[i];
+            }
+        }
+    }
+    return {begin, begin + bytes};
+}
+
+void collect_ranges(const ov::Tensor& tensor, ByteRanges& ranges) {
+    const auto range = byte_range(tensor);
+    if (range.first != nullptr) {
+        ranges.push_back(range);
+    }
+}
+
+// A nested map -- in a map value or in an element of a std::vector<ov::AnyMap> -- is walked by the ov::AnyMap overload.
+// Declared before the ov::Any overload so that the std::vector<ov::AnyMap> element call below resolves to the map
+// overload (a forward declaration only; `using MapWalker = void(ov::AnyMap&, ...)` would bind it to the Any value).
+void collect_ranges(const ov::AnyMap& map, ByteRanges& ranges);
+
+void collect_ranges(const ov::Any& value, ByteRanges& ranges) {
+    if (value.is<ov::Tensor>()) {
+        collect_ranges(value.as<ov::Tensor>(), ranges);
+    } else if (value.is<std::vector<ov::Tensor>>()) {
+        for (const auto& tensor : value.as<std::vector<ov::Tensor>>()) {
+            collect_ranges(tensor, ranges);
+        }
+    } else if (value.is<ov::AnyMap>()) {
+        collect_ranges(value.as<ov::AnyMap>(), ranges);
+    } else if (value.is<std::vector<ov::AnyMap>>()) {
+        for (const auto& map : value.as<std::vector<ov::AnyMap>>()) {
+            collect_ranges(map, ranges);
+        }
+    }
+}
+
+void collect_ranges(const ov::AnyMap& map, ByteRanges& ranges) {
+    for (const auto& [key, value] : map) {
+        collect_ranges(value, ranges);
+    }
+}
+
+ov::Tensor detach(const ov::Tensor& tensor, const ByteRanges& borrowed) {
+    const auto range = byte_range(tensor);
+    for (const auto& [from, to] : borrowed) {
+        if (range.first != nullptr && range.first < to && from < range.second) {
+            ov::Tensor copy(tensor.get_element_type(), tensor.get_shape());
+            tensor.copy_to(copy);
+            return copy;
+        }
+    }
+    return tensor;
+}
+
+// Returns nullopt when the value holds no tensor and no nested map: it needs no rebuild then. A map in a value is copied,
+// detached and returned, so a nested tensor is detached wherever it sits.
+std::optional<ov::Any> detach_value(const ov::Any& value, const ByteRanges& borrowed) {
+    if (value.is<ov::Tensor>()) {
+        return ov::Any(detach(value.as<ov::Tensor>(), borrowed));
+    }
+    if (value.is<std::vector<ov::Tensor>>()) {
+        std::vector<ov::Tensor> tensors;
+        for (const auto& tensor : value.as<std::vector<ov::Tensor>>()) {
+            tensors.push_back(detach(tensor, borrowed));
+        }
+        return ov::Any(std::move(tensors));
+    }
+    if (value.is<ov::AnyMap>()) {
+        ov::AnyMap map = value.as<ov::AnyMap>();
+        for (auto& [key, item] : map) {
+            if (auto detached = detach_value(item, borrowed)) {
+                item = std::move(*detached);
+            }
+        }
+        return ov::Any(std::move(map));
+    }
+    if (value.is<std::vector<ov::AnyMap>>()) {
+        auto maps = value.as<std::vector<ov::AnyMap>>();
+        for (auto& map : maps) {
+            for (auto& [key, item] : map) {
+                if (auto detached = detach_value(item, borrowed)) {
+                    item = std::move(*detached);
+                }
+            }
+        }
+        return ov::Any(std::move(maps));
+    }
+    return std::nullopt;
+}
 
 ov::AnyMap canonicalize_map(const ov::AnyMap& map, const std::string& path, const Context& ctx) {
     ov::AnyMap result;
@@ -159,6 +268,22 @@ ov::AnyMap canonicalize_inputs(const ov::AnyMap& value, const std::string& path)
 
 ov::AnyMap rewrap_outputs(const ov::AnyMap& value, const std::string& path) {
     return canonicalize_map(value, path, Context{true});
+}
+
+ByteRanges tensor_ranges(const ov::AnyMap& map) {
+    ByteRanges ranges;
+    collect_ranges(map, ranges);
+    return ranges;
+}
+
+void detach_borrowed(ov::AnyMap& map, const ByteRanges& borrowed) {
+    // In place: a tensor is only ever replaced by a copy, and rebuilding the map would drop the callbacks it holds (an
+    // ov::Any carrying a std::function is not one of the canonical alternatives it can be stored in).
+    for (auto& [key, value] : map) {
+        if (auto detached = detach_value(value, borrowed)) {
+            value = std::move(*detached);
+        }
+    }
 }
 
 }  // namespace detail

@@ -23,6 +23,9 @@
 #    include <windows.h>
 #else
 #    include <dlfcn.h>
+#    if defined(__APPLE__)
+#        include <mach-o/dyld.h>  // _dyld_image_count / _dyld_get_image_name: the loaded images, by file name
+#    endif
 #endif
 
 #include <nlohmann/json.hpp>
@@ -49,8 +52,25 @@ constexpr const char* kOvLegacyEntryName = "create_extensions";
 // Libraries are pinned for the process lifetime: the handle is never released.
 #ifdef _WIN32
 void* open_library(const std::filesystem::path& path) {
-    HMODULE handle = LoadLibraryW(path.wstring().c_str());
-    OPENVINO_ASSERT(handle != nullptr, "Cannot load extension library '", path.string(), "'");
+    HMODULE handle = nullptr;
+    if (path.has_parent_path()) {
+        // Same search order as ov::util::load_shared_object(): the library's own directory serves its dependencies.
+        std::wstring previous(GetDllDirectoryW(0, nullptr), L'\0');
+        if (!previous.empty()) {
+            previous.resize(GetDllDirectoryW(static_cast<DWORD>(previous.size()), previous.data()));
+        }
+        SetDllDirectoryW(path.parent_path().c_str());
+        handle = LoadLibraryW(path.wstring().c_str());
+        const DWORD error = GetLastError();
+        // nullptr, not L"": an empty string would *add* the current directory to the search order instead of restoring
+        // the previous state, which no directory at all spells as nullptr.
+        SetDllDirectoryW(previous.empty() ? nullptr : previous.c_str());
+        SetLastError(error);
+    } else {
+        handle = LoadLibraryW(path.wstring().c_str());  // bare name: system search
+    }
+    const DWORD error = GetLastError();
+    OPENVINO_ASSERT(handle != nullptr, "Cannot load extension library '", path.string(), "': error ", error);
     return reinterpret_cast<void*>(handle);
 }
 
@@ -89,8 +109,16 @@ std::filesystem::path module_path(void* library) {
     return std::filesystem::path(buffer);
 }
 #else
+// RTLD_FIRST (Apple): dlsym(handle) searches this image only, never its dependencies, which is the ownership check
+// find_own_symbol() needs there. A Linux handle needs no such flag: the glibc branch below compares the load biases.
+#    if defined(__APPLE__)
+constexpr int kDlFlags = RTLD_NOW | RTLD_LOCAL | RTLD_FIRST;
+#    else
+constexpr int kDlFlags = RTLD_NOW | RTLD_LOCAL;
+#    endif
+
 void* open_library(const std::filesystem::path& path) {
-    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* handle = dlopen(path.c_str(), kDlFlags);
     if (handle == nullptr) {
         const char* reason = dlerror();
         OPENVINO_THROW("Cannot load extension library '", path.string(), "': ", reason ? reason : "unknown error");
@@ -102,6 +130,12 @@ void* find_symbol(void* library, const char* name) {
     return dlsym(library, name);
 }
 
+#    if defined(__APPLE__)
+// RTLD_FIRST already limits dlsym() to the image the handle was opened for: no ownership check is needed.
+void* find_own_symbol(void* library, const char* name) {
+    return dlsym(library, name);
+}
+#    elif defined(__GLIBC__) && !defined(__ANDROID__)
 // The link map of `library` itself. RTLD_DI_LINKMAP (glibc) reports the object dlopen() returned a handle for -- never
 // one of its DT_NEEDED dependencies -- which is what module_path() below and the symbol ownership check need.
 //
@@ -111,7 +145,6 @@ void* find_symbol(void* library, const char* name) {
 // RTLD_DI_LINKMAP, so both spellings name the one type the C library fills in; the two leading members are the ones
 // glibc documents for it (public since 2.3.3, unchanged through 2.39) and neither file is available on other POSIX
 // systems, where RTLD_DI_LINKMAP itself is absent.
-#    if defined(__linux__) || defined(__GLIBC__)
 struct link_map {
     // Declared as in glibc's <link.h>: it is a pointer, not an integer, because some architectures pack flags into the low
     // bits of the bias there.
@@ -126,12 +159,6 @@ link_map* own_link_map(void* library) {
     }
     return map;
 }
-#    else
-link_map* own_link_map(void* library) {
-    (void) library;
-    return nullptr;
-}
-#    endif
 
 // Base address of `library` itself (its ELF load bias): a symbol defined by this shared object -- and not by one of its
 // DT_NEEDED dependencies -- maps into [l_addr, ...) and therefore carries exactly this dli_fbase.
@@ -145,17 +172,46 @@ void* own_base_address(void* library) {
 // libopenvino_runtime_extension.so and was then reported as having its own OpenVINO entry point.
 void* find_own_symbol(void* library, const char* name) {
     void* symbol = dlsym(library, name);
-    if (symbol == nullptr) {
+    const void* base = own_base_address(library);
+    if (symbol == nullptr || base == nullptr) {
         return nullptr;
     }
-    const void* base = own_base_address(library);
     Dl_info info{};
-    if (base == nullptr || dladdr(symbol, &info) == 0 || info.dli_fbase != base) {
-        return nullptr;  // defined by a dependency (or the owner cannot be told): not this library's entry point
+    if (dladdr(symbol, &info) == 0 || info.dli_fbase != base) {
+        return nullptr;  // defined by a DT_NEEDED dependency of this library
     }
     return symbol;
 }
+#    else
+// No RTLD_FIRST (Apple only) and no RTLD_DI_LINKMAP (glibc only): the owner of a definition is the object RTLD_NOLOAD
+// returns for the file dladdr() reports, which loads nothing.
+void* find_own_symbol(void* library, const char* name) {
+    void* symbol = dlsym(library, name);
+    Dl_info info{};
+    if (symbol == nullptr || dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
+        return nullptr;
+    }
+    void* owner = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+    if (owner != nullptr) {
+        dlclose(owner);  // drops only the reference taken above
+    }
+    return owner == library ? symbol : nullptr;
+}
+#    endif
 
+#    if defined(__APPLE__)
+// Path of an already loaded library given by its file name; empty if it is not loaded. Never loads anything: dlopen() by
+// a leaf name is not reliable on dyld, so the loaded images are walked instead.
+std::filesystem::path loaded_library_path(const std::string& name) {
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char* image = _dyld_get_image_name(i);
+        if (image != nullptr && std::filesystem::path(image).filename() == name) {
+            return image;
+        }
+    }
+    return {};
+}
+#    else
 // Path of an already loaded library given by its soname; empty if it is not loaded. Never loads anything.
 std::filesystem::path loaded_library_path(const std::string& soname) {
     void* handle = dlopen(soname.c_str(), RTLD_NOW | RTLD_NOLOAD);
@@ -177,15 +233,18 @@ std::filesystem::path loaded_library_path(const std::string& soname) {
     dlclose(handle);  // only drops the reference taken by dlopen above
     return result;
 }
+#    endif
 
-// Canonical path of the file `library` was loaded from. The link map names the file directly; when the loader reports no
-// name (a handle opened by a relative name glibc kept verbatim, or a system without RTLD_DI_LINKMAP) the address of a
+// Canonical path of the file `library` was loaded from: the glibc link map names it directly, which is the file the
+// handle was opened for. Elsewhere -- and on glibc for a handle opened by a name it kept verbatim -- the address of a
 // symbol this library itself defines maps to that file through dladdr instead.
 std::filesystem::path module_path(void* library) {
+#    if defined(__GLIBC__) && !defined(__ANDROID__)
     if (const link_map* map = own_link_map(library); map != nullptr && map->l_name != nullptr &&
         map->l_name[0] != '\0') {
         return std::filesystem::path(map->l_name);
     }
+#    endif
     void* symbol = nullptr;
     for (const char* name : {OV_GENAI_EXTENSION_ENTRY_NAME, kOvQueryEntryName, kOvEntryName, kOvLegacyEntryName}) {
         symbol = find_own_symbol(library, name);
@@ -194,8 +253,8 @@ std::filesystem::path module_path(void* library) {
         }
     }
     if (symbol == nullptr) {
-        // No entry point at all: dlopen() returned a link_map* (not a code address inside the library), which dladdr()
-        // cannot resolve, so the path stays the one the caller gave.
+        // No entry point at all: the handle is not a code address inside the library (on glibc it is the link_map*), so
+        // dladdr() cannot resolve it and the path stays the one the caller gave.
         symbol = library;
     }
     Dl_info info{};
@@ -405,6 +464,9 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
             manifest.module->query_capability(extension_sdk::CapabilityId::GenericPipelineProvider));
         if (result->provider != nullptr) {
             result->tasks = result->provider->declared_tasks();
+            if (result->tasks.empty()) {
+                result->provider = nullptr;  // nothing declared: the capability is absent
+            }
         }
         result->exporter = static_cast<extension_sdk::IModelExporter*>(
             manifest.module->query_capability(extension_sdk::CapabilityId::ModelExporter));
@@ -416,11 +478,12 @@ std::shared_ptr<LoadedExtension> handshake(const std::filesystem::path& path, vo
     } catch (const std::exception& e) {
         OPENVINO_THROW(where, ": ", e.what());
     }
-    OPENVINO_ASSERT(result->provider != nullptr || result->exporter != nullptr,
+    OPENVINO_ASSERT(result->provider != nullptr || result->exporter != nullptr ||
+                        !result->runtime_extension_sonames.empty(),
                     where,
-                    ": provides none of the capabilities of this host (GenericPipelineProvider, ModelExporter)");
+                    ": provides none of the capabilities of this host (GenericPipelineProvider, ModelExporter, a "
+                    "Runtime extension)");
     if (result->provider != nullptr) {
-        OPENVINO_ASSERT(!result->tasks.empty(), where, ": declares no tasks");
         for (const auto& task : result->tasks) {
             OPENVINO_ASSERT(!task.empty(), where, ": declares an empty task name");
         }
@@ -517,23 +580,30 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
     // the system search and the same file by its full path must register the extension once.
     const std::filesystem::path path = [&] {
         const std::filesystem::path resolved = module_path(library);
+#    if defined(__APPLE__)
+        // A library loaded by a bare file name that exports no entry point has no code symbol to attribute to it; an
+        // empty answer keeps the bare name, which the loader itself resolves, instead of anchoring it to the current
+        // directory.
+        if (resolved.empty() && is_bare_name(requested)) {
+            return requested;
+        }
+#    endif
         return resolved.empty() ? canonical_path(requested) : canonical_path(resolved);
     }();
     if (m_paths.count(path)) {
         return;  // the same file was registered under its canonical path already
     }
+    // D5: a library is a GenAI extension when it exports the GenAI entry, an OpenVINO extension when it exports one of
+    // its own; a library with neither may still be an OpenVINO extension that forwards `create_extensions` out of a
+    // dependency, which the OpenVINO loader has always accepted. It is handed to the Core, which accepts or rejects it,
+    // unless it also exports the GenAI entry and fails that handshake.
     void* genai_entry = find_own_symbol(library, OV_GENAI_EXTENSION_ENTRY_NAME);
     const bool ov_entry = has_ov_entry(library);
-    OPENVINO_ASSERT(genai_entry != nullptr || ov_entry,
-                    "not an OpenVINO / GenAI extension: '",
-                    path.string(),
-                    "' exports neither '",
-                    OV_GENAI_EXTENSION_ENTRY_NAME,
-                    "' nor an OpenVINO extension entry point");
 
     // Everything that can be rejected is checked before the first registration with the OpenVINO Core.
     std::shared_ptr<LoadedExtension> loaded;
     std::vector<std::filesystem::path> ov_paths;  // libraries to register with the Core, in order
+    std::set<std::filesystem::path> dependencies;  // the subset of ov_paths a GenAI extension declares
     if (genai_entry != nullptr) {
         loaded = handshake(path, library, genai_entry);
         // Manifest names identify an extension across builds: two different libraries claiming the same name are a
@@ -584,20 +654,31 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
                             "' which is not loaded: the DT_NEEDED entry of the extension does not match its manifest "
                             "or the installation layout");
             ov_paths.push_back(canonical_path(dependency));
+            dependencies.insert(ov_paths.back());
         }
     }
     if (ov_entry) {
         ov_paths.push_back(path);
     }
+    if (genai_entry == nullptr && !ov_entry) {
+        ov_paths.push_back(path);  // possibly a library forwarding the OpenVINO entry from its dependency (D5)
+    }
 
+    // One copy per process of a Runtime extension a GenAI extension depends on. Unrelated OpenVINO extensions that only
+    // share a file name are independent libraries, as they are for ov::Core.
     for (const auto& ov_path : ov_paths) {
-        const auto found = m_ov_stems.find(library_stem(ov_path));
-        OPENVINO_ASSERT(found == m_ov_stems.end() || found->second == ov_path,
-                        "OpenVINO extension '",
-                        ov_path.string(),
-                        "' is a second copy of '",
-                        found == m_ov_stems.end() ? "" : found->second.string(),
-                        "' that is already registered. Load only one copy: the one the GenAI extension links against.");
+        for (const auto& registered : m_ov_extension_paths) {
+            if (registered == ov_path || library_stem(registered) != library_stem(ov_path)) {
+                continue;
+            }
+            OPENVINO_ASSERT(!dependencies.count(ov_path) && !m_dependency_paths.count(registered),
+                            "OpenVINO extension '",
+                            ov_path.string(),
+                            "' is a second copy of '",
+                            registered.string(),
+                            "' that is already registered. Load only one copy: the one the GenAI extension links "
+                            "against.");
+        }
     }
 
     for (const auto& ov_path : ov_paths) {
@@ -606,9 +687,9 @@ void ExtensionRegistry::add_library(const std::filesystem::path& library_path) {
         }
         utils::singleton_core().add_extension(ov_path);  // OpenVINO runs its own handshake and pins the library
         m_ov_extension_paths.push_back(ov_path);
-        m_ov_stems[library_stem(ov_path)] = ov_path;
         m_paths.insert(ov_path);
     }
+    m_dependency_paths.insert(dependencies.begin(), dependencies.end());
 
     if (loaded) {
         m_extensions.push_back(std::move(loaded));

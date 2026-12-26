@@ -6,10 +6,48 @@
 
 #include "extension_host/canonical_value.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/genai/dev/generic_streamer.hpp"
 
 namespace ov {
 namespace genai {
 namespace detail {
+
+namespace {
+
+// A chunk reaches the caller's callback, which may keep it after generate() returned: a chunk tensor that borrows an
+// input is replaced by an owning copy before the callback sees it.
+void detach_callbacks(ov::AnyMap& map, const ByteRanges& borrowed) {
+    // By key: assigning through the `value` reference may reallocate the map, which invalidates the iterators it came from.
+    std::vector<std::string> callback_keys;
+    // A callback inside a list of maps cannot be reached by key: the list is rebuilt with every element wrapped.
+    std::vector<std::string> map_list_keys;
+    for (auto& [key, value] : map) {
+        if (value.is<dev::GenericStreamerCallback>()) {
+            callback_keys.push_back(key);
+        } else if (value.is<ov::AnyMap>()) {
+            detach_callbacks(value.as<ov::AnyMap>(), borrowed);
+        } else if (value.is<std::vector<ov::AnyMap>>()) {
+            map_list_keys.push_back(key);
+        }
+    }
+    for (const auto& key : callback_keys) {
+        const auto user = map.at(key).as<dev::GenericStreamerCallback>();
+        map[key] = dev::GenericStreamerCallback([user, borrowed](const ov::AnyMap& chunk) {
+            ov::AnyMap detached = chunk;
+            detach_borrowed(detached, borrowed);
+            return user(detached);
+        });
+    }
+    for (const auto& key : map_list_keys) {
+        auto maps = map.at(key).as<std::vector<ov::AnyMap>>();
+        for (auto& element : maps) {
+            detach_callbacks(element, borrowed);
+        }
+        map[key] = std::move(maps);
+    }
+}
+
+}  // namespace
 
 ExtensionGenericAdapter::ExtensionGenericAdapter(const RouteMatch& route,
                                                  const std::filesystem::path& models_path,
@@ -33,7 +71,9 @@ ExtensionGenericAdapter::ExtensionGenericAdapter(const RouteMatch& route,
 }
 
 ov::AnyMap ExtensionGenericAdapter::generate(const ov::AnyMap& inputs) {
-    const auto canonical_inputs = canonicalize_inputs(inputs, "inputs");
+    ov::AnyMap canonical_inputs = canonicalize_inputs(inputs, "inputs");
+    const ByteRanges borrowed = tensor_ranges(canonical_inputs);
+    detach_callbacks(canonical_inputs, borrowed);
     ov::AnyMap outputs;
     try {
         outputs = m_runner->generate(canonical_inputs);
@@ -44,7 +84,9 @@ ov::AnyMap ExtensionGenericAdapter::generate(const ov::AnyMap& inputs) {
     } catch (...) {
         OPENVINO_THROW("GenAI extension '", m_extension->name, "': generate failed with an unknown exception");
     }
-    return rewrap_outputs(outputs, "outputs");
+    ov::AnyMap result = rewrap_outputs(outputs, "outputs");
+    detach_borrowed(result, borrowed);
+    return result;
 }
 
 }  // namespace detail

@@ -91,7 +91,9 @@ std::filesystem::path make_model_dir(const std::string& name, const std::string&
     static const std::map<std::string, std::string> tasks = {{"echo.marker", "ext_echo"},
                                                               {"echo2.marker", "ext_echo2"},
                                                               {"echo3.marker", "ext_echo3"},
-                                                              {"dual.marker", "ext_dual"}};
+                                                              {"dual.marker", "ext_dual"},
+                                                              {"any.marker", "ext_echo"},
+                                                              {"nestedcb.marker", "ext_nested_cb"}};
     auto dir = root / name;
     std::filesystem::create_directories(dir);
     if (!marker.empty()) {
@@ -130,8 +132,9 @@ TEST_F(HostExtensionTest, AddExtensionIsIdempotent) {
     EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_ok")));
 }
 
-#ifndef _WIN32
-// Unix only: dlopen() has a search path an env variable can extend without touching the loader's cache.
+#if !defined(_WIN32) && !defined(__APPLE__)
+// Unix only: dlopen() has a search path an env variable can extend without touching the loader's cache. dyld reads
+// DYLD_LIBRARY_PATH once, at process startup, so an Apple process cannot change it from inside a test.
 TEST_F(HostExtensionTest, BareLibraryNameIsResolvedThroughLD_LIBRARY_PATH) {
     // mock_ok is already registered by SetUpTestSuite through its full path: the bare name must be a no-op, not a
     // second registration of the same file.
@@ -167,7 +170,7 @@ TEST_F(HostExtensionTest, BareLibraryNameInCurrentDirectoryIsDeduplicatedWithThe
     EXPECT_EQ(ov::genai::dev::GenericPipeline(dir, "CPU").task_type(), "ext_echo3");
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 // GA-4. Every other bare-name case either finds the mock in the current directory or resolves a library that is already
 // registered. This one runs in its own process (CTest ENVIRONMENT, src/extension_sdk/tests/CMakeLists.txt) whose
 // LD_LIBRARY_PATH names the fixture directory, so the first load of "mock_ok3.so" is a genuine loader search path lookup
@@ -206,11 +209,14 @@ TEST_F(HostExtensionTest, BareLibraryNameThatTheLoaderCanNotFindIsReported) {
     EXPECT_NE(msg.find("libnothing_is_here.so"), std::string::npos) << msg;
 }
 
-TEST_F(HostExtensionTest, LibraryWithoutEntryIsRejected) {
+TEST_F(HostExtensionTest, LibraryWithoutAnyEntryIsHandedToTheCore) {
+    // D5: the OpenVINO loader accepts `create_extensions` that a library only re-exports, and a library with no entry of
+    // its own cannot be told apart from one here. It goes to the Core, whose loader refuses it.
     auto msg = error_of([] {
         ov::genai::dev::add_extension(mock_path("mock_no_entry"));
     });
-    EXPECT_NE(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
+    EXPECT_FALSE(msg.empty());
+    EXPECT_EQ(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
 }
 
 TEST_F(HostExtensionTest, MissingFileIsRejected) {
@@ -247,7 +253,7 @@ TEST_F(HostExtensionTest, UndefinedSymbolIsRejectedAtLoadTime) {
 #ifdef _WIN32
     // The fixture is Unix only (src/extension_sdk/tests/CMakeLists.txt): on Windows an unresolved import fails the
     // link of the mock itself, so there is no library left to load.
-    GTEST_SKIP() << "mock_undefined_symbol is built only on Unix (--unresolved-symbols=ignore-all)";
+    GTEST_SKIP() << "mock_undefined_symbol is built only on Unix (-undefined dynamic_lookup / --unresolved-symbols)";
 #else
     // RTLD_NOW resolves every symbol in dlopen; RTLD_LAZY would only fail when the function is first called.
     auto msg = error_of([] {
@@ -375,6 +381,16 @@ TEST_F(HostExtensionTest, ExtensionsPropertyLoadsThroughTheRegistryAndIsStripped
         {ov::genai::extensions(std::vector<std::filesystem::path>{mock_path("mock_ok2")})}));
 }
 
+// The `extensions` property is loaded before the task is routed. Both are arguments of one construction, and C++ leaves
+// their evaluation order unspecified: only a statement sequence makes the order independent of the compiler.
+TEST_F(HostExtensionTest, TaskOfAPropertyOnlyExtensionIsResolved) {
+    auto dir = make_model_dir("lazy", "");
+    const ov::AnyMap properties{
+        ov::genai::extensions(std::vector<std::filesystem::path>{mock_path("mock_lazy")})};
+    ov::genai::dev::GenericPipeline pipe("ext_lazy", dir, "CPU", properties);
+    EXPECT_EQ(pipe.task_type(), "ext_lazy");
+}
+
 TEST_F(HostExtensionTest, ExtensionsPropertyWithRejectedLibraryFails) {
     auto dir = make_model_dir("strip_bad", "echo.marker");
     const auto msg = error_of([&] {
@@ -392,6 +408,23 @@ TEST_F(HostExtensionTest, ExporterOnlyLibraryIsAccepted) {
     EXPECT_TRUE(report.has_value());
 }
 
+// A provider that declares no task is a capability that is absent, not an error: the other capabilities of the extension
+// (here the exporter) are kept.
+TEST_F(HostExtensionTest, ExtensionDeclaringNoTasksKeepsItsOtherCapabilities) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(mock_path("mock_no_tasks_exporter")));
+    const auto types = ov::genai::dev::declared_model_types();
+    EXPECT_NE(std::find(types.begin(), types.end(), "mock_model_no_tasks"), types.end());
+}
+
+// MOCK_DIR_USER exists only where the mock does; _WIN32 alone is not enough (the fixture needs the OpenVINO developer API).
+#ifdef MOCK_DIR_USER
+// The dependency sits next to the library, in a directory no search path names: only the library's own directory search
+// (which the OpenVINO loader performs) finds it.
+TEST_F(HostExtensionTest, DependencyNextToTheLibraryIsFound) {
+    EXPECT_NO_THROW(ov::genai::dev::add_extension(std::filesystem::path(MOCK_DIR_USER)));
+}
+#endif
+
 TEST_F(HostExtensionTest, LibraryWithoutAnyCapabilityIsRejected) {
     const auto msg = error_of([] {
         ov::genai::dev::add_extension(mock_path("mock_no_capability"));
@@ -406,6 +439,23 @@ TEST_F(HostExtensionTest, OpenVinoQueryEntryAloneIsRecognizedAsAnExtension) {
     });
     EXPECT_FALSE(msg.empty());
     EXPECT_EQ(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
+}
+
+TEST_F(HostExtensionTest, LibraryForwardingCreateExtensionsFromItsDependencyIsHandedToTheCore) {
+    // D5: a library with no GenAI entry and no OpenVINO entry of its own is a library for ov::Core to accept or reject --
+    // here it exports `create_extensions` only through the Runtime extension it links, which is what the OpenVINO loader
+    // has always accepted, so the host must not refuse it for having neither entry point.
+#ifndef MOCK_HAS_OV_FORWARDER
+    // The fixture links the OpenVINO developer target: a build without it cannot express the case.
+    GTEST_SKIP() << "mock_ov_forwarder is built only with openvino::core::dev";
+#else
+    const auto msg = error_of([] {
+        ov::genai::dev::add_extension(mock_path("mock_ov_forwarder"));
+    });
+    EXPECT_EQ(msg.find("not an OpenVINO / GenAI extension"), std::string::npos) << msg;
+    // Accepted or rejected by the Core: here accepted, and registered once.
+    EXPECT_EQ(error_of([] { ov::genai::dev::add_extension(mock_path("mock_ov_forwarder")); }), "");
+#endif
 }
 
 TEST_F(HostExtensionTest, NonCanonicalPropertyIsRejectedWithPath) {
@@ -507,6 +557,143 @@ TEST_F(HostExtensionTest, NonCanonicalOutputIsRejected) {
         pipe.generate(ov::AnyMap{{"callback_output", true}});
     });
     EXPECT_NE(msg2.find("outputs.cb"), std::string::npos) << msg2;
+}
+
+// v5.7 5.1: an output owns its memory. The echo runner returns its inputs as is, so an output that is not detached
+// still points into the caller's buffer.
+TEST_F(HostExtensionTest, PassthroughOutputsDoNotBorrowInputMemory) {
+    auto dir = make_model_dir("passthrough", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f, 3.f, 4.f};
+    const ov::Tensor input(ov::element::f32, ov::Shape{4}, buffer.data());
+    auto out = pipe.generate(ov::AnyMap{{"x", input}, {"v", std::vector<ov::Tensor>{input}}});
+    const auto x = out.at("x").as<ov::Tensor>();
+    const auto v = out.at("v").as<std::vector<ov::Tensor>>().at(0);
+    buffer.assign(4, -1.f);
+    EXPECT_NE(x.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(x.data<float>()[0], 1.f);
+    EXPECT_NE(v.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(v.data<float>()[3], 4.f);
+}
+
+TEST_F(HostExtensionTest, NestedPassthroughOutputsDoNotBorrowInputMemory) {
+    // The echo runner returns each input value as is, a tensor inside a map or a list of maps included: every one of
+    // them is detached, not only the top level output.
+    auto dir = make_model_dir("nested_passthrough", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f, 3.f, 4.f};
+    const ov::Tensor input(ov::element::f32, ov::Shape{4}, buffer.data());
+    auto out = pipe.generate(ov::AnyMap{{"m", ov::AnyMap{{"y", input}}},
+                                        {"vm", std::vector<ov::AnyMap>{{{"y", input}}}}});
+    const auto m = out.at("m").as<ov::AnyMap>().at("y").as<ov::Tensor>();
+    const auto vm = out.at("vm").as<std::vector<ov::AnyMap>>().at(0).at("y").as<ov::Tensor>();
+    buffer.assign(4, -1.f);
+    EXPECT_NE(m.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(m.data<float>()[0], 1.f);
+    EXPECT_NE(vm.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(vm.data<float>()[3], 4.f);
+}
+
+TEST_F(HostExtensionTest, NestedInputEchoedToTopLevelOutputDoesNotBorrowInputMemory) {
+    // The echo runner answers `nested_tensor` with the tensor of the nested input map: a top level output that borrows
+    // an input found one level down.
+    auto dir = make_model_dir("nested_input_echo", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f, 3.f, 4.f};
+    const ov::Tensor input(ov::element::f32, ov::Shape{4}, buffer.data());
+    auto out = pipe.generate(ov::AnyMap{{"nested_map", ov::AnyMap{{"y", input}}}, {"nested_tensor", true}});
+    const auto nested = out.at("tensor").as<ov::Tensor>();
+    buffer.assign(4, -1.f);
+    EXPECT_NE(nested.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(nested.data<float>()[3], 4.f);
+}
+
+// A chunk is handed to the caller's callback, which may keep it: it must not borrow the input either.
+// A chunk is handed to the caller's callback, which may keep it: it must not borrow the input either.
+TEST_F(HostExtensionTest, StreamedChunksDoNotBorrowInputMemory) {
+    auto dir = make_model_dir("chunk_passthrough", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f};
+    ov::Tensor seen;
+    // The mock streams the `chunk` template as it is, so the chunk tensor is the input tensor: the host is the only one
+    // that can detach it. A tensor of the chunk is taken by value: a reference would be a view of the chunk object, not
+    // of its buffer.
+    ov::genai::dev::GenericStreamerCallback cb = [&](const ov::AnyMap& chunk) {
+        seen = chunk.at("t").as<ov::Tensor>();
+        return ov::genai::StreamingStatus::RUNNING;
+    };
+    const ov::Tensor input(ov::element::f32, ov::Shape{2}, buffer.data());
+    pipe.generate(ov::AnyMap{{"chunk", ov::AnyMap{{"t", input}}}, {"video_streamer", cb}});
+    ASSERT_TRUE(seen);
+    buffer.assign(2, -1.f);
+    EXPECT_NE(seen.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(seen.data<float>()[1], 2.f);
+}
+
+TEST_F(HostExtensionTest, NestedStreamedChunksDoNotBorrowInputMemory) {
+    // The same for a chunk tensor inside a map, a list of tensors or a list of maps: the callback may keep all of them.
+    auto dir = make_model_dir("nested_chunk_passthrough", "any.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f};
+    ov::AnyMap seen;
+    const ov::Tensor input(ov::element::f32, ov::Shape{2}, buffer.data());
+    ov::genai::dev::GenericStreamerCallback cb = [&](const ov::AnyMap& chunk) {
+        seen = chunk;
+        return ov::genai::StreamingStatus::RUNNING;
+    };
+    pipe.generate(ov::AnyMap{{"chunk",
+                              ov::AnyMap{{"m", ov::AnyMap{{"y", input}}},
+                                         {"v", std::vector<ov::Tensor>{input}},
+                                         {"vm", std::vector<ov::AnyMap>{{{"y", input}}}}}},
+                             {"video_streamer", cb}});
+    ASSERT_FALSE(seen.empty());
+    const auto m = seen.at("m").as<ov::AnyMap>().at("y").as<ov::Tensor>();
+    const auto v = seen.at("v").as<std::vector<ov::Tensor>>().at(0);
+    const auto vm = seen.at("vm").as<std::vector<ov::AnyMap>>().at(0).at("y").as<ov::Tensor>();
+    buffer.assign(2, -1.f);
+    EXPECT_NE(m.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(m.data<float>()[0], 1.f);
+    EXPECT_NE(v.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(v.data<float>()[1], 2.f);
+    EXPECT_NE(vm.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(vm.data<float>()[1], 2.f);
+}
+
+TEST_F(HostExtensionTest, NestedCallbackChunksDoNotBorrowInputMemory) {
+    // A callback held by a map, or by an element of a list of maps, is handed to the runner like any other input value
+    // and sees the chunk the extension sends through it: those chunks follow the same rule as a top level callback.
+    ov::genai::dev::add_extension(mock_path("mock_nested_cb"));  // owns its task: no other test loads it
+    auto dir = make_model_dir("nested_callback", "nestedcb.marker");
+    ov::genai::dev::GenericPipeline pipe(dir, "CPU");
+    std::vector<float> buffer{1.f, 2.f};
+    const ov::Tensor input(ov::element::f32, ov::Shape{2}, buffer.data());
+    // A status is a small integer: RUNNING (0) for a chunk detached or not, so each callback answers RUNNING only when the
+    // tensor it saw no longer borrows the input, STOP otherwise; the task reports the statuses it got back.
+    ov::Tensor nested_seen;
+    ov::Tensor listed_seen;
+    ov::genai::dev::GenericStreamerCallback nested_cb = [&](const ov::AnyMap& chunk) {
+        nested_seen = chunk.at("t").as<ov::Tensor>();
+        return nested_seen.data<float>() == buffer.data() ? ov::genai::StreamingStatus::STOP
+                                                          : ov::genai::StreamingStatus::RUNNING;
+    };
+    ov::genai::dev::GenericStreamerCallback listed_cb = [&](const ov::AnyMap& chunk) {
+        listed_seen = chunk.at("t").as<ov::Tensor>();
+        return listed_seen.data<float>() == buffer.data() ? ov::genai::StreamingStatus::STOP
+                                                          : ov::genai::StreamingStatus::RUNNING;
+    };
+    auto out = pipe.generate(ov::AnyMap{{"nested_callbacks", true},
+                                        {"chunk", ov::AnyMap{{"t", input}}},
+                                        {"nested_map", ov::AnyMap{{"video_streamer", nested_cb}}},
+                                        {"listed_map", std::vector<ov::AnyMap>{{{"video_streamer", listed_cb}}}}});
+    ASSERT_TRUE(nested_seen) << "the callback inside a map was never called";
+    ASSERT_TRUE(listed_seen) << "the callback inside a list of maps was never called";
+    EXPECT_EQ(out.at("nested_status").as<int64_t>(), 0) << "a chunk of a nested callback borrows the input";
+    EXPECT_EQ(out.at("listed_status").as<int64_t>(), 0) << "a chunk of a listed callback borrows the input";
+    buffer.assign(2, -1.f);
+    EXPECT_NE(nested_seen.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(nested_seen.data<float>()[1], 2.f);
+    EXPECT_NE(listed_seen.data<float>(), buffer.data());
+    EXPECT_FLOAT_EQ(listed_seen.data<float>()[1], 2.f);
 }
 
 TEST_F(HostExtensionTest, ExtensionExceptionIsTranslated) {

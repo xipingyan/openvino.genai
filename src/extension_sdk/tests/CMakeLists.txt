@@ -105,6 +105,8 @@ set_target_properties(mock_rt_ext PROPERTIES
 
 add_mock_extension(mock_ok)
 add_mock_extension(mock_ok2 DEFINITIONS MOCK_TASK="ext_echo2")
+# Tasks of their own for the tests that are about one input the echo task does not act on (callbacks inside containers).
+add_mock_extension(mock_nested_cb DEFINITIONS MOCK_TASK="ext_nested_cb")
 # GA-12 #3: the same manifest name as mock_ok, a different task: the duplicate name must be rejected. mock_ok_named
 # declares another name (no conflict) and mock_ok_unnamed has no name at all (a placeholder, never a conflict).
 add_mock_extension(mock_ok_dup_name DEFINITIONS MOCK_TASK="ext_dup_name" MOCK_NAME="mock_ok")
@@ -138,9 +140,23 @@ add_mock_extension(mock_exporter_dup DEFINITIONS MOCK_TASK="ext_exporter_dup" MO
 add_mock_extension(mock_exporter_only DEFINITIONS MOCK_NO_PROVIDER MOCK_EXPORT_TYPE="mock_model_only")
 add_mock_extension(mock_no_capability DEFINITIONS MOCK_NO_PROVIDER)
 add_mock_extension(mock_ov_query_only DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_OV_QUERY_ONLY)
-# Declares libmock_rt_ext.so in the manifest and links it (DT_NEEDED).
-add_mock_extension(mock_dep_ok DEFINITIONS MOCK_TASK="ext_dep_ok" MOCK_DEP_SONAME="libmock_rt_ext.so"
+# Loaded only through the `extensions` property by one test.
+add_mock_extension(mock_lazy DEFINITIONS MOCK_TASK="ext_lazy")
+# Zero-capability extension: no task at all, but an exporter / a declared Runtime extension dependency.
+add_mock_extension(mock_no_tasks_exporter DEFINITIONS MOCK_NO_TASKS MOCK_EXPORT_TYPE="mock_model_no_tasks")
+add_mock_extension(mock_no_tasks_dep DEFINITIONS MOCK_NO_TASKS MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_rt_ext>"
                    MOCK_DEP_LINKED LINK mock_rt_ext)
+# Declares libmock_rt_ext.so in the manifest and links it (DT_NEEDED).
+add_mock_extension(mock_dep_ok DEFINITIONS MOCK_TASK="ext_dep_ok" MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_rt_ext>"
+                   MOCK_DEP_LINKED LINK mock_rt_ext)
+# D5: a library that only forwards `create_extensions` from its dependency. It exports neither entry point itself: the
+# definition it forwards lives in libmock_rt_ext, which it links. Without the OpenVINO developer API the dependency has no
+# entry point to forward and the case cannot be expressed.
+if(MOCK_OV_DEV_API_TARGET)
+    add_mock_extension(mock_ov_forwarder DEFINITIONS MOCK_NO_GENAI_ENTRY MOCK_FORWARD_OV_ENTRY MOCK_DEP_LINKED
+                       MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_rt_ext>"
+                       MOCK_DEP_MODULE="$<TARGET_FILE_BASE_NAME:mock_rt_ext>" LINK mock_rt_ext)
+endif()
 # Declares a library that is not loaded.
 add_mock_extension(mock_dep_missing DEFINITIONS MOCK_TASK="ext_dep_missing" MOCK_DEP_SONAME="libmock_not_loaded.so")
 # Needs a symbol nothing provides: RTLD_NOW must reject it at load time. Unix only: Windows LoadLibrary()+GetProcAddress
@@ -148,37 +164,75 @@ add_mock_extension(mock_dep_missing DEFINITIONS MOCK_TASK="ext_dep_missing" MOCK
 # exist there and the host tests skip the corresponding case on _WIN32.
 if(NOT WIN32)
     add_mock_extension(mock_undefined_symbol DEFINITIONS MOCK_TASK="ext_undef" MOCK_UNDEFINED_SYMBOL)
-    target_link_options(mock_undefined_symbol PRIVATE "LINKER:--unresolved-symbols=ignore-all")
+    if(APPLE)
+        # ld64 has no --unresolved-symbols.
+        target_link_options(mock_undefined_symbol PRIVATE "-Wl,-undefined,dynamic_lookup")
+    else()
+        target_link_options(mock_undefined_symbol PRIVATE "LINKER:--unresolved-symbols=ignore-all")
+    endif()
 endif()
 
-set(MOCK_TARGETS mock_ok mock_ok2 mock_ok3 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry mock_dual mock_ov_fail
-                 mock_ov_only mock_exporter mock_exporter_dup mock_rt_ext mock_dep_ok mock_dep_missing
-                 mock_undefined_symbol mock_exporter_only mock_no_capability mock_ov_query_only
+set(MOCK_TARGETS mock_ok mock_ok2 mock_nested_cb mock_ok3 mock_bad_spi mock_bad_abi mock_dup_task mock_no_entry
+                 mock_dual mock_ov_fail mock_ov_only mock_exporter mock_exporter_dup mock_rt_ext mock_dep_ok
+                 mock_dep_missing mock_undefined_symbol mock_exporter_only mock_no_capability mock_ov_query_only
+                 mock_lazy mock_no_tasks_exporter mock_no_tasks_dep
                  mock_ok_dup_name mock_ok_named mock_ok_unnamed mock_target_ok mock_target_major mock_target_future
                  mock_target_garbage mock_legacy_manifest)
+if(MOCK_OV_DEV_API_TARGET)
+    list(APPEND MOCK_TARGETS mock_ov_forwarder)
+endif()
+
+if(WIN32)
+    # A library and its dependency in a directory that is on no search path: loading the first one must also find the
+    # second, as the OpenVINO loader does. Without the OpenVINO developer API the dependency has no entry point at all and
+    # the case cannot tell a found dependency from a missing one.
+    if(MOCK_OV_DEV_API_TARGET)
+        add_library(mock_dir_dep SHARED "${MOCK_DIR}/mock_extension.cpp")
+        target_link_libraries(mock_dir_dep PRIVATE openvino_genai_extension_sdk ${MOCK_OV_DEV_API_TARGET})
+        target_compile_definitions(mock_dir_dep PRIVATE MOCK_NO_GENAI_ENTRY MOCK_OV_CREATE_EXTENSIONS
+                                   MOCK_NAME="mock_dir_dep" HAVE_OV_EXTENSION_ABI=1)
+        add_mock_extension(mock_dir_user DEFINITIONS MOCK_TASK="ext_dir_dep"
+                           MOCK_DEP_SONAME="$<TARGET_FILE_NAME:mock_dir_dep>" MOCK_DEP_LINKED LINK mock_dir_dep)
+        set_target_properties(mock_dir_dep mock_dir_user PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${MOCK_OUT_DIR}/dir_dep"
+            RUNTIME_OUTPUT_DIRECTORY "${MOCK_OUT_DIR}/dir_dep"
+            ARCHIVE_OUTPUT_DIRECTORY "${MOCK_OUT_DIR}/dir_dep/lib")
+        list(APPEND MOCK_TARGETS mock_dir_user)
+    endif()
+endif()
 
 function(add_host_test name source)
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE openvino::genai gtest_main)
+    # Mock libraries are <name>.dll on Windows and <name>.so elsewhere; the tests append the suffix themselves.
+    target_compile_definitions(${name} PRIVATE MOCK_EXT_SUFFIX="${CMAKE_SHARED_LIBRARY_SUFFIX}")
     if(WIN32)
-        # Mock libraries are <name>.dll on Windows and <name>.so elsewhere; the tests append the suffix themselves.
-        target_compile_definitions(${name} PRIVATE MOCK_EXT_SUFFIX=".dll")
         # Test executables only dlopen / LoadLibrary the fixtures at run time.
         target_compile_definitions(${name} PRIVATE NOMINMAX)
-    else()
-        target_compile_definitions(${name} PRIVATE MOCK_EXT_SUFFIX=".so")
     endif()
     target_compile_definitions(${name} PRIVATE MOCK_EXT_DIR="${MOCK_OUT_DIR}")
     add_dependencies(${name} ${MOCK_TARGETS})
+    if(APPLE)
+        set(_mock_rpath "@loader_path/../genai_ext_fixtures;@loader_path/../genai_ext_fixtures/bin")
+    else()
+        set(_mock_rpath "$ORIGIN/../genai_ext_fixtures;$ORIGIN/../genai_ext_fixtures/bin")
+    endif()
     set_target_properties(${name} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests"
         # The fixtures (and their dependencies) are found next to or beside the test executables.
-        BUILD_RPATH "$ORIGIN/../genai_ext_fixtures;$ORIGIN/../genai_ext_fixtures/bin")
+        BUILD_RPATH "${_mock_rpath}")
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
 enable_testing()
 add_host_test(ov_genai_host_ext_tests host/host_ext_tests.cpp)
+if(WIN32 AND TARGET mock_dir_user)
+    target_compile_definitions(ov_genai_host_ext_tests PRIVATE MOCK_DIR_USER="$<TARGET_FILE:mock_dir_user>")
+endif()
+# The forwarder fixture exists only with the OpenVINO developer API; the host test that loads it skips otherwise.
+if(TARGET mock_ov_forwarder)
+    target_compile_definitions(ov_genai_host_ext_tests PRIVATE MOCK_HAS_OV_FORWARDER=1)
+endif()
 # GA-4: the loader search path (LD_LIBRARY_PATH, read by the dynamic loader at process startup) must name the fixtures
 # in a test process of its own, before anything is loaded: the bare-name load of a mock that is not in the current
 # directory then genuinely exercises the loader search (see BareLibraryNameIsResolvedThroughTheSearchPath* in
@@ -191,6 +245,14 @@ if(UNIX AND NOT APPLE AND NOT CMAKE_CROSSCOMPILING)
         ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:${MOCK_OUT_DIR}"
         LABELS "OV_EXT")
 endif()
+
+# GA-10: the compile-time ABI tag. No extension library is loaded: the expected string is the one the host compares.
+add_executable(ov_genai_host_abi_tag_tests host/host_abi_tag_tests.cpp)
+target_link_libraries(ov_genai_host_abi_tag_tests PRIVATE openvino_genai_extension_sdk gtest_main)
+set_target_properties(ov_genai_host_abi_tag_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/genai_ext_tests")
+add_test(NAME ov_genai_host_abi_tag_tests COMMAND ov_genai_host_abi_tag_tests)
+set_tests_properties(ov_genai_host_abi_tag_tests PROPERTIES LABELS "OV_EXT")
 
 add_host_test(ov_genai_host_ext_conflict_tests host/host_ext_conflict_tests.cpp)
 target_compile_definitions(ov_genai_host_ext_conflict_tests PRIVATE MOCK_HOST_OV_VERSION="${MOCK_DEFINED_TARGET_VERSION}")

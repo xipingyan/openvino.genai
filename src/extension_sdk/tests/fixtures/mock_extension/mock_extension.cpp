@@ -11,9 +11,11 @@
 //   MOCK_OV_FAIL           also exports `ov_create_runtime_extensions` that fails the OpenVINO handshake
 //   MOCK_OV_QUERY_ONLY     also exports `ov_query_runtime_extension` (fails the OpenVINO handshake)
 //   MOCK_NO_PROVIDER       does not offer the GenericPipelineProvider capability
+//   MOCK_NO_TASKS          offers a GenericPipelineProvider that declares no task
 //   MOCK_EXPORT_TYPE       also offers the ModelExporter capability for this model type
 //   MOCK_DEP_SONAME        declares this library as a Runtime extension dependency in the manifest
 //   MOCK_DEP_LINKED        also references a symbol of that library, so it is a DT_NEEDED of this one
+//   MOCK_DEP_MODULE        Windows only, with MOCK_FORWARD_OV_ENTRY: module name that defines create_extensions
 //   MOCK_UNDEFINED_SYMBOL  references a function that nothing provides (RTLD_NOW must reject the load)
 //   MOCK_NAME              manifest `name` (default "mock_extension"); two libraries with the same name are a conflict
 //   MOCK_TARGET_VERSION    manifest `runtime_extension_target_version` (default: field left null)
@@ -70,6 +72,23 @@
 #endif
 #ifdef MOCK_DEP_LINKED
 extern "C" MOCK_IMPORTED_SYMBOL int mock_unrelated_symbol();
+#    ifdef MOCK_FORWARD_OV_ENTRY
+#        if defined(_WIN32)
+// Windows: this DLL must EXPORT create_extensions, and GetProcAddress() searches one module only -- never its
+// dependencies -- so linking the import library of the dependency is not enough. The linker export directive defines no
+// body: it forwards the export to the copy inside the dependency (which the import library loads), and the forwarder
+// then has an export in its own export directory. The declaration is openvino/core/extension.hpp's (dllimport in a
+// consumer), so it is not repeated here: a redeclaration would be a C4273 inconsistency.
+#            if !defined(MOCK_DEP_MODULE)
+#                error "MOCK_FORWARD_OV_ENTRY on Windows needs MOCK_DEP_MODULE: the module that defines create_extensions"
+#            endif
+#            pragma comment(linker, "/export:create_extensions=" MOCK_DEP_MODULE ".create_extensions")
+#        else
+// The reference below is the only thing that keeps the dependency in the dynamic section: this library has no GenAI
+// entry, so the mock never calls it.
+extern "C" __attribute__((visibility("default"))) void create_extensions(std::vector<ov::Extension::Ptr>& ext);
+#        endif
+#    endif
 #endif
 #ifdef MOCK_UNDEFINED_SYMBOL
 extern "C" MOCK_IMPORTED_SYMBOL int mock_function_nobody_provides();
@@ -131,12 +150,24 @@ public:
                 out["cb"] = std::function<void()>([] {});
             } else if (key == "stream") {
                 stream(in, static_cast<int64_t>(value.as<int64_t>()), out);
+            } else if (key == "nested_map" || key == "listed_map") {
+                continue;  // inputs of nested_callbacks: never echoed back
             } else if (key == "video_streamer") {
                 continue;  // callbacks are never echoed back
             } else if (key == "chunk") {
                 // Template of the streamed chunk: each chunk the callback receives starts with a copy of it (keys of
                 // `chunk` are not echoed in `out` either). Without `stream` no chunk is sent, see stream_chunk().
                 continue;
+            } else if (key == "nested_tensor") {
+                // The tensor stored under "y" of the map the caller passed as `nested_map`, echoed as a top level
+                // output: a caller that cannot hand the extension a top level input tensor (Python) sees a top level
+                // output that borrows an input all the same.
+                const auto map_it = in.find("nested_map");
+                const auto& map = map_it->second.as<ov::AnyMap>();
+                const auto tensor_it = map.find("y");
+                if (tensor_it != map.end() && tensor_it->second.is<ov::Tensor>()) {
+                    out["tensor"] = tensor_it->second;
+                }
             } else if (key == "echo_prop" || key == "echo_nested_prop") {
                 // Reads a property the pipeline was constructed with back out of m_props, as the value the runner stored
                 // (for a tensor, the bytes it received at construction), so the caller sees whether those bytes still
@@ -148,6 +179,11 @@ public:
                 out["type_of_" + key] = type_name(value);
                 out[key] = value;
             }
+        }
+        // Not part of the if / else chain above, whose `make_tensor` head is false for it: the chunk is sent through the
+        // callbacks the caller passed inside containers.
+        if (in.count("nested_callbacks")) {
+            nested_callbacks(in, out);
         }
         const auto chunk_it = in.find("chunk");
         if (chunk_it != in.end()) {
@@ -187,6 +223,12 @@ private:
         return it->second;
     }
 
+    // A canonicalized map: the map itself, or the text it prints as (ov::Any reports a readable conversion).
+    static bool is_map_value(const ov::Any& v) {
+        return (v.type_info() == typeid(ov::AnyMap) && !v.is<std::string>()) ||
+               (v.is<std::string>() && v.as<std::string>().rfind("{\n", 0) == 0);
+    }
+
     static std::string type_name(const ov::Any& v) {
         if (v.is<int64_t>()) return "int64";
         if (v.is<uint64_t>()) return "uint64";
@@ -198,7 +240,8 @@ private:
         if (v.is<std::vector<uint64_t>>()) return "vec_uint64";
         if (v.is<std::vector<double>>()) return "vec_double";
         if (v.is<std::vector<std::string>>()) return "vec_string";
-        if (v.is<ov::AnyMap>()) return "map";
+        // A map cannot be recognized with is<ov::AnyMap>(): that also accepts the text a map prints as.
+        if (is_map_value(v)) return "map";
         if (v.is<std::vector<ov::AnyMap>>()) return "vec_map";
         if (v.is<Callback>()) return "callback";
         return "other";
@@ -234,8 +277,9 @@ private:
         out["status"] = status;
     }
 
-    // Streams the `chunk` template once as is when the caller asked for a streamer without `stream` (one chunk, no end
-    // marker): the C++ -> Python conversion of a chunk is testable without the streaming contract. No streamer, nothing.
+    // Streams the `chunk` template once, as it is, when the caller asked for a streamer without `stream` (one chunk, no
+    // end marker): the C++ -> Python conversion of a chunk is testable without the streaming contract, and a chunk
+    // tensor still borrows the input of the template -- the host detaches it, not this runner. No streamer, nothing.
     static void stream_chunk(const ov::AnyMap& in, const ov::AnyMap& chunk, ov::AnyMap& /*out*/) {
         auto it = in.find("video_streamer");
         if (it == in.end() || !it->second.is<Callback>()) {
@@ -247,6 +291,25 @@ private:
         it->second.as<Callback>()(chunk);
     }
 
+    // Sends the `chunk` template once through the callback held by the map under "nested_map" and through the callback
+    // of the first element of the list of maps under "listed_map", and reports the status each of them returned.
+    static void nested_callbacks(const ov::AnyMap& in, ov::AnyMap& out) {
+        const auto call = [](const ov::AnyMap& callback, const ov::AnyMap& chunk) {
+            const auto it = callback.find("video_streamer");
+            if (it == callback.end() || !it->second.is<Callback>()) {
+                throw std::runtime_error("nested_callbacks requires a 'video_streamer' callback");
+            }
+            return static_cast<int64_t>(it->second.as<Callback>()(chunk));
+        };
+        const ov::AnyMap chunk = in.at("chunk").as<ov::AnyMap>();
+        if (in.count("nested_map")) {
+            out["nested_status"] = call(in.at("nested_map").as<ov::AnyMap>(), chunk);
+        }
+        if (in.count("listed_map")) {
+            out["listed_status"] = call(in.at("listed_map").as<std::vector<ov::AnyMap>>().at(0), chunk);
+        }
+    }
+
     std::string m_device;
     ov::AnyMap m_props;
 };
@@ -254,7 +317,11 @@ private:
 class EchoProvider final : public IGenericPipelineProvider {
 public:
     std::vector<std::string> declared_tasks() const override {
+#ifdef MOCK_NO_TASKS
+        return {};
+#else
         return {MOCK_TASK};
+#endif
     }
 
     std::unique_ptr<IGenericRunner> create_runner(const std::string& task,
@@ -401,6 +468,15 @@ extern "C" OV_GENAI_EXTENSION_EXPORT int mock_unrelated_symbol() {
 extern "C" OPENVINO_EXTENSION_C_API void create_extensions(std::vector<ov::Extension::Ptr>& ext) {
     ext.clear();
 }
+#endif
+
+#ifdef MOCK_FORWARD_OV_ENTRY
+// D5: the legacy entry point this library only forwards. It is not defined by a body here: a POSIX build references the
+// definition of libmock_rt_ext, a Windows build takes the address through that library's import library (which the
+// export directive above needs as well) and exports it itself.
+namespace {
+void (*volatile keeps_the_forwarded_symbol)(std::vector<ov::Extension::Ptr>&) = &create_extensions;
+}  // namespace
 #endif
 
 #ifdef MOCK_OV_FAIL
