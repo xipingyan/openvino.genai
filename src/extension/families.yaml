@@ -9,6 +9,6 @@
   tasks: [video_super_resolution]
   model_types: [flashvsr]
   requires: [ov_runtime_extension]
-  devices: [GPU, CPU]
+  devices: [GPU]
   converter: ov_genai_ext_convert
   status: stable
