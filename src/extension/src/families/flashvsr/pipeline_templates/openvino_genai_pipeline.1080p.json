@@ -1,0 +1,140 @@
+{
+  "task": "video_super_resolution",
+  "global_context": {
+    "model_type": "flashvsr"
+  },
+  "pipeline_modules": {
+    "pipeline_params": {
+      "outputs": [
+        {
+          "name": "video",
+          "type": "OVTensor"
+        },
+        {
+          "name": "seed",
+          "type": "Int"
+        },
+        {
+          "name": "video_streamer",
+          "type": "VideoStreamerVariantPtr"
+        }
+      ],
+      "type": "ParameterModule"
+    },
+    "video_preprocess": {
+      "device": "${device}",
+      "inputs": [
+        {
+          "name": "video",
+          "source": "pipeline_params.video",
+          "type": "OVTensor"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "raw_data",
+          "type": "OVTensor"
+        },
+        {
+          "name": "video_geometry",
+          "type": "VecInt64"
+        }
+      ],
+      "params": {
+        "model_path": ".",
+        "target_width": 1920,
+        "target_height": 1152,
+        "size_multiple": 128,
+        "frame_multiple": 8,
+        "tail_repeat": 4,
+        "min_frames": 33
+      },
+      "type": "VideoPreprocessModule"
+    },
+    "denoiser_loop": {
+      "device": "${device}",
+      "inputs": [
+        {
+          "name": "lq_video",
+          "source": "video_preprocess.raw_data",
+          "type": "OVTensor"
+        },
+        {
+          "name": "video_geometry",
+          "source": "video_preprocess.video_geometry",
+          "type": "VecInt64"
+        },
+        {
+          "name": "seed",
+          "source": "pipeline_params.seed",
+          "type": "Int"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video_latents",
+          "type": "OVTensor"
+        }
+      ],
+      "params": {
+        "model_path": ".",
+        "enable_dynamic_weights": true,
+        "cache_dir": "./ov_cache/denoiser_loop",
+        "target_video_height": 1152,
+        "target_video_width": 1920
+      },
+      "type": "DenoiserLoopModule"
+    },
+    "vae_decoder": {
+      "device": "${device}",
+      "inputs": [
+        {
+          "name": "video_latents",
+          "source": "denoiser_loop.video_latents",
+          "type": "OVTensor"
+        },
+        {
+          "name": "lq_video",
+          "source": "video_preprocess.raw_data",
+          "type": "OVTensor"
+        },
+        {
+          "name": "video_geometry",
+          "source": "video_preprocess.video_geometry",
+          "type": "VecInt64"
+        },
+        {
+          "name": "video_streamer",
+          "source": "pipeline_params.video_streamer",
+          "type": "VideoStreamerVariantPtr"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "OVTensor"
+        }
+      ],
+      "params": {
+        "model_path": ".",
+        "drop_video_output_when_streaming": true,
+        "target_video_height": 1152,
+        "target_video_width": 1920,
+        "tc_decoder_chunk_latent_frames": 1,
+        "enable_dynamic_weights": true,
+        "cache_dir": "./ov_cache/vae_decoder"
+      },
+      "type": "VAEDecoderModule"
+    },
+    "pipeline_result": {
+      "inputs": [
+        {
+          "name": "video",
+          "source": "vae_decoder.video",
+          "type": "OVTensor"
+        }
+      ],
+      "type": "ResultModule"
+    }
+  }
+}

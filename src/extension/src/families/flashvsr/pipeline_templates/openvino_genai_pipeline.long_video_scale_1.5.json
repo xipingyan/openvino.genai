@@ -1,0 +1,240 @@
+{
+  "task": "video_super_resolution",
+  "global_context": {
+    "model_type": "flashvsr"
+  },
+  "pipeline_modules": {
+    "pipeline_params": {
+      "outputs": [
+        {
+          "name": "video",
+          "type": "OVTensor"
+        },
+        {
+          "name": "seed",
+          "type": "Int"
+        },
+        {
+          "name": "video_streamer",
+          "type": "VideoStreamerVariantPtr"
+        }
+      ],
+      "type": "ParameterModule"
+    },
+    "video_preprocess": {
+      "device": "${device}",
+      "inputs": [
+        {
+          "name": "video",
+          "source": "pipeline_params.video",
+          "type": "OVTensor"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "raw_data",
+          "type": "OVTensor"
+        },
+        {
+          "name": "video_geometry",
+          "type": "VecInt64"
+        }
+      ],
+      "params": {
+        "model_path": ".",
+        "scale": 1.5,
+        "size_multiple": 128,
+        "frame_multiple": 8,
+        "tail_repeat": 4,
+        "min_frames": 33
+      },
+      "type": "VideoPreprocessModule"
+    },
+    "chunk_loop": {
+      "type": "LoopModule",
+      "inputs": [
+        {
+          "name": "lq_video",
+          "source": "video_preprocess.raw_data",
+          "type": "OVTensor"
+        },
+        {
+          "name": "video_geometry",
+          "source": "video_preprocess.video_geometry",
+          "type": "VecInt64"
+        },
+        {
+          "name": "seed",
+          "source": "pipeline_params.seed",
+          "type": "Int"
+        },
+        {
+          "name": "video_streamer",
+          "source": "pipeline_params.video_streamer",
+          "type": "VideoStreamerVariantPtr"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "next_process_idx",
+          "type": "Int"
+        }
+      ],
+      "params": {
+        "sub_module_name": "flashvsr_chunk",
+        "continue_output": "has_more_chunks",
+        "max_iterations": "0",
+        "loop_carried": "next_process_idx:cur_process_idx",
+        "reset_between_calls": "true"
+      }
+    },
+    "pipeline_result": {
+      "inputs": [
+        {
+          "name": "chunks_processed",
+          "source": "chunk_loop.next_process_idx",
+          "type": "Int"
+        }
+      ],
+      "type": "ResultModule"
+    }
+  },
+  "sub_modules": [
+    {
+      "name": "flashvsr_chunk",
+      "chunk_params": {
+        "type": "ParameterModule",
+        "outputs": [
+          {
+            "name": "lq_video",
+            "type": "OVTensor"
+          },
+          {
+            "name": "video_geometry",
+            "type": "VecInt64"
+          },
+          {
+            "name": "seed",
+            "type": "Int"
+          },
+          {
+            "name": "video_streamer",
+            "type": "VideoStreamerVariantPtr"
+          },
+          {
+            "name": "cur_process_idx",
+            "type": "Int"
+          }
+        ]
+      },
+      "denoiser_loop": {
+        "device": "${device}",
+        "inputs": [
+          {
+            "name": "lq_video",
+            "source": "chunk_params.lq_video",
+            "type": "OVTensor"
+          },
+          {
+            "name": "video_geometry",
+            "source": "chunk_params.video_geometry",
+            "type": "VecInt64"
+          },
+          {
+            "name": "seed",
+            "source": "chunk_params.seed",
+            "type": "Int"
+          },
+          {
+            "name": "cur_process_idx",
+            "source": "chunk_params.cur_process_idx",
+            "type": "Int"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "video_latents",
+            "type": "OVTensor"
+          },
+          {
+            "name": "latent_frame_offset",
+            "type": "Int"
+          },
+          {
+            "name": "next_process_idx",
+            "type": "Int"
+          },
+          {
+            "name": "has_more_chunks",
+            "type": "Int"
+          }
+        ],
+        "params": {
+          "model_path": "."
+        },
+        "type": "DenoiserLoopModule"
+      },
+      "vae_decoder": {
+        "device": "${device}",
+        "inputs": [
+          {
+            "name": "video_latents",
+            "source": "denoiser_loop.video_latents",
+            "type": "OVTensor"
+          },
+          {
+            "name": "lq_video",
+            "source": "chunk_params.lq_video",
+            "type": "OVTensor"
+          },
+          {
+            "name": "video_geometry",
+            "source": "chunk_params.video_geometry",
+            "type": "VecInt64"
+          },
+          {
+            "name": "latent_frame_offset",
+            "source": "denoiser_loop.latent_frame_offset",
+            "type": "Int"
+          },
+          {
+            "name": "video_streamer",
+            "source": "chunk_params.video_streamer",
+            "type": "VideoStreamerVariantPtr"
+          },
+          {
+            "name": "has_more",
+            "source": "denoiser_loop.has_more_chunks",
+            "type": "Int"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "video",
+            "type": "OVTensor"
+          }
+        ],
+        "params": {
+          "model_path": ".",
+          "tc_decoder_chunk_latent_frames": 1
+        },
+        "type": "VAEDecoderModule"
+      },
+      "chunk_result": {
+        "inputs": [
+          {
+            "name": "next_process_idx",
+            "source": "denoiser_loop.next_process_idx",
+            "type": "Int"
+          },
+          {
+            "name": "has_more_chunks",
+            "source": "denoiser_loop.has_more_chunks",
+            "type": "Int"
+          }
+        ],
+        "type": "ResultModule"
+      }
+    }
+  ]
+}

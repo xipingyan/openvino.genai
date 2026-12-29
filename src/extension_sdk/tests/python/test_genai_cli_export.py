@@ -3,16 +3,20 @@
 
 """`genai-cli export --extension` (CPU only, no model data, no torch, no OpenVINO Python package).
 
-The genai-cli sources are imported from the source tree and call the real host through py_openvino_genai. The extensions
-are the SDK fixtures: the mock exporter (writes two fake IRs; tests the genai-cli side) and a mock GenAI extension
-without an exporter (`mock_ok`, an ordinary library of the host task table).
+The genai-cli sources are imported from the source tree and call the real host through py_openvino_genai. Two kinds of
+extensions are used: the mock exporter (writes two fake IRs; tests the genai-cli side) and the real
+libopenvino_genai_extension.so (tests the FlashVSR policy of the options with dry runs).
 
 Environment:
+  GENAI_EXT_LIBRARY     optional: path to libopenvino_genai_extension.so
   MOCK_EXPORTER         path to the mock_exporter library (tests/fixtures/mock_extension, model type `mock_model`)
   MOCK_EXT_DIR          directory with the mock_*.so fixtures (genai_ext_fixtures)
   OV_GENAI_PY_DIR       directory containing py_openvino_genai
   GENAI_PY_SRC          src/python of the genai source tree (the openvino_genai/_cli sources)
   OPENVINO_LIB_PATHS    Windows only: directories of the OpenVINO libraries (set by setupvars)
+
+The extension SDK tests run without a reference extension library; a build with the FlashVSR extension sets
+GENAI_EXT_LIBRARY, which selects the FlashVSR policy cases below.
 """
 
 import contextlib
@@ -52,6 +56,8 @@ MOCK_EXPORTER = os.environ["MOCK_EXPORTER"]
 EXT_LIBRARY = os.path.join(
     os.environ["MOCK_EXT_DIR"], "mock_ok" + {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
 )
+# The reference extension is optional: the SDK tests of a host-only build have no library to load.
+GENAI_EXT_LIBRARY = os.environ.get("GENAI_EXT_LIBRARY")
 
 
 class ExportTestBase(unittest.TestCase):
@@ -59,6 +65,8 @@ class ExportTestBase(unittest.TestCase):
     def setUpClass(cls):
         host.add_extension(EXT_LIBRARY)
         host.add_extension(MOCK_EXPORTER)
+        if GENAI_EXT_LIBRARY:
+            host.add_extension(GENAI_EXT_LIBRARY)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -325,9 +333,8 @@ class MockExtensionExportTest(ExportTestBase):
     def test_openvino_exception_prefixes_are_removed(self):
         error = RuntimeError(
             "GenAI extension '/x.so': Exception from /src/a.cpp:16:\nCheck 'a == b' failed at /src/b.cpp:62: "
-            "models do not support it"
-        )
-        self.assertEqual(extension_export._message(error), "GenAI extension '/x.so': models do not support it")
+            "FlashVSR models do not support it")
+        self.assertEqual(extension_export._message(error), "GenAI extension '/x.so': FlashVSR models do not support it")
 
     def test_strip_extension_args(self):
         self.assertEqual(
@@ -404,6 +411,76 @@ class CompressSubmodelsTest(unittest.TestCase):
     def test_nothing_to_compress_does_not_import_openvino(self):
         with mock.patch.dict(sys.modules, {"openvino": None}):
             extension_export._compress_submodels({"submodels": [{"name": "dit", "file": "dit.xml"}]}, Path("/nowhere"))
+
+
+WITH_CONVERTER = os.environ.get("GENAI_EXT_WITH_CONVERTER", "ON") == "ON"
+
+
+@unittest.skipUnless(GENAI_EXT_LIBRARY, "no reference extension library: GENAI_EXT_LIBRARY is not set")
+@unittest.skipUnless(WITH_CONVERTER, "the extension is built without the model converter")
+class FlashvsrOptionsTest(ExportTestBase):
+    """The FlashVSR policy of the real extension (dry runs: nothing is read or written)."""
+
+    def plan(self, *options):
+        parser, args = self.args(*options)
+        return host.export_model_with_extensions("flashvsr", self.checkpoint, self.root / "out.tmp",
+                                                 extension_export._user_options(parser, args), True)
+
+    def test_default_is_fp16_without_compression(self):
+        plan = self.plan()
+        self.assertEqual([s["name"] for s in plan["submodels"]], ["lq_proj_in", "dit", "tc_decoder"])
+        self.assertTrue(all("compression" not in s for s in plan["submodels"]))
+        self.assertIn("ov_extensions", plan)  # added by the host
+
+    def test_fp16_and_fp32_are_not_compressed(self):
+        for weight_format in ("fp16", "fp32"):
+            with self.subTest(weight_format=weight_format):
+                plan = self.plan("--weight-format", weight_format, "--task", "video-super-resolution")
+                self.assertTrue(all("compression" not in s for s in plan["submodels"]))
+
+    def test_int8_compresses_the_dit_only(self):
+        compression = {s["name"]: s.get("compression") for s in self.plan("--weight-format", "int8")["submodels"]}
+        self.assertEqual(compression["dit"], {"mode": "int8_asym", "ratio": 1.0, "group_size": -1})
+        self.assertIsNone(compression["lq_proj_in"])
+        self.assertIsNone(compression["tc_decoder"])
+        sym = {s["name"]: s.get("compression") for s in self.plan("--weight-format", "int8", "--sym")["submodels"]}
+        self.assertEqual(sym["dit"]["mode"], "int8_sym")
+
+    def test_unsupported_options_are_usage_errors(self):
+        self.checkpoint_with("flashvsr")
+        for argv, message in (
+            (("--weight-format", "int4"), "fp16"),
+            (("--weight-format", "nf4"), "fp16"),
+            (("--weight-format", "fp16", "--sym"), "--sym needs --weight-format int8"),
+            (("--weight-format", "int8", "--ratio", "0.5"), "--ratio is not supported"),
+            (("--weight-format", "int8", "--group-size", "64"), "--group-size is not supported"),
+            (("--weight-format", "int8", "--awq"), "data aware"),
+            (("--quant-mode", "int8"), "data aware"),
+            (("--weight-format", "int8", "--dataset", "wikitext2"), "data aware"),
+            (("--pad-token-id", "1"), "--pad-token-id is not supported"),
+            (("--disable-stateful",), "--disable-stateful is not supported"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn(message, self.rejected(*argv))
+
+    def test_task_option_is_not_forwarded(self):
+        """`task` configures optimum-intel, not the extension conversion: FlashVSR derives the task from its own model
+        type and accepts only its dry run, whatever `--task` says."""
+        self.checkpoint_with("flashvsr")
+        plan = self.plan("--task", "text-generation")
+        self.assertTrue(plan["submodels"])  # the extension converted the checkpoint: it never saw --task
+
+
+@unittest.skipUnless(GENAI_EXT_LIBRARY, "no reference extension library: GENAI_EXT_LIBRARY is not set")
+@unittest.skipIf(WITH_CONVERTER, "the extension is built with the model converter")
+class WithoutConverterTest(ExportTestBase):
+    """Without GENAI_EXT_WITH_CONVERTER the extension declares no ModelExporter: it claims no model type (G16)."""
+
+    def test_flashvsr_is_not_claimed(self):
+        self.checkpoint_with("flashvsr")
+        parser, args = self.args()
+        self.assertIsNone(host.export_model_with_extensions("flashvsr", self.checkpoint, self.root / "out.tmp",
+                                                            extension_export._user_options(parser, args), True))
 
 
 if __name__ == "__main__":
